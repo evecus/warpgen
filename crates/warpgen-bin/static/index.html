@@ -336,6 +336,14 @@
       });
     }
 
+    async function enterApp() {
+      $('loginCard').style.display = 'none';
+      $('app').style.display = 'block';
+      $('loginMsg').textContent = '';
+      await Promise.all([loadSettings(), loadConfigs(), loadEndpoints(), loadTunnelStatus()]);
+      startEvents();
+    }
+
     $('loginForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       $('loginMsg').textContent = '登录中...';
@@ -344,16 +352,25 @@
           method: 'POST',
           body: JSON.stringify({ username: $('username').value, password: $('password').value }),
         });
-        $('loginCard').style.display = 'none';
-        $('app').style.display = 'block';
-        $('loginMsg').textContent = '';
-        await Promise.all([loadSettings(), loadConfigs(), loadEndpoints(), loadTunnelStatus()]);
-        startEvents();
+        await enterApp();
       } catch (err) {
         $('loginMsg').textContent = '登录失败：' + err.message;
         $('loginMsg').className = 'error';
       }
     });
+
+    // 启动时探测鉴权模式：未设置管理员密码则免登录，直接进入面板。
+    (async function bootstrap() {
+      try {
+        const r = await fetch('/api/auth-mode', { credentials: 'same-origin' });
+        const mode = r.ok ? await r.json() : { auth_required: true };
+        if (!mode.auth_required) {
+          await enterApp();
+        }
+      } catch (_) {
+        // 探测失败则保持登录页，由用户尝试登录
+      }
+    })();
 
     $('genBtn').addEventListener('click', async () => {
       $('genBtn').disabled = true;
@@ -420,9 +437,17 @@
 
     $('logoutBtn').addEventListener('click', async () => {
       await api('/api/logout', { method: 'POST' });
-      $('app').style.display = 'none';
-      $('loginCard').style.display = 'block';
       if (eventSource) eventSource.close();
+      const r = await fetch('/api/auth-mode', { credentials: 'same-origin' });
+      const mode = r.ok ? await r.json() : { auth_required: true };
+      if (!mode.auth_required) {
+        // 免登录模式没有会话概念，仅刷新数据
+        await Promise.all([loadSettings(), loadConfigs(), loadEndpoints(), loadTunnelStatus()]);
+        startEvents();
+      } else {
+        $('app').style.display = 'none';
+        $('loginCard').style.display = 'block';
+      }
     });
 
     $('tunnelStartBtn').addEventListener('click', startTunnel);

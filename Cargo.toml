@@ -3,11 +3,11 @@ resolver = "2"
 members = [
     "crates/warpgen-core",
     "crates/warpgen-scan",
-    "crates/warpgen-web",
+    "crates/warpgen-bin",
     "crates/warpgen-wg",
     "crates/warpgen-client",
 ]
-default-members = ["crates/warpgen-web"]
+default-members = ["crates/warpgen-bin"]
 
 [workspace.package]
 version = "0.1.0"

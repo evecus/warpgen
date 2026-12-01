@@ -1,9 +1,13 @@
 [package]
-name = "warpgen-web"
+name = "warpgen-bin"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+
+[[bin]]
+name = "warpgen"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

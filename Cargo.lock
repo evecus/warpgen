@@ -2875,6 +2875,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpgen-bin"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "axum",
+ "chrono",
+ "futures-util",
+ "hex",
+ "password-hash",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tower-http 0.5.2",
+ "tracing",
+ "tracing-subscriber",
+ "warpgen-client",
+ "warpgen-core",
+ "warpgen-scan",
+]
+
+[[package]]
 name = "warpgen-client"
 version = "0.1.0"
 dependencies = [
@@ -2932,35 +2961,6 @@ dependencies = [
  "tracing",
  "warpgen-core",
  "x25519-dalek 3.0.0",
-]
-
-[[package]]
-name = "warpgen-web"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "argon2",
- "axum",
- "chrono",
- "futures-util",
- "hex",
- "password-hash",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tower",
- "tower-http 0.5.2",
- "tracing",
- "tracing-subscriber",
- "warpgen-client",
- "warpgen-core",
- "warpgen-scan",
 ]
 
 [[package]]

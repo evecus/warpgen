@@ -2,14 +2,14 @@
 
 一个用 Rust 写的轻量 WARP 配置生成服务：本地生成 X25519 密钥，模拟官方 WARP 客户端注册设备，把 Cloudflare 返回的设备身份转换成 sing-box WireGuard outbound JSON。
 
-**单二进制交付**：整个项目只产出一个可执行文件 `warpgen-web`，前端面板已编译进二进制，生成、扫描、隧道启停、配置管理全部在网页面板完成。运行期只需二进制 + 一个数据库文件，不产生任何配置/规则文件。仓库同时内嵌了自己的客户端运行时（见下）。
+**单二进制交付**：整个项目只产出一个可执行文件 `warpgen`，前端面板已编译进二进制，生成、扫描、隧道启停、配置管理全部在网页面板完成。运行期只需二进制 + 一个数据库文件，不产生任何配置/规则文件。默认监听 `0.0.0.0:8080`，默认免登录。仓库同时内嵌了自己的客户端运行时（见下）。
 
 ## 目录结构
 
 ```text
 crates/warpgen-core/    注册、密钥、sing-box JSON 输出
 crates/warpgen-scan/    真实 WireGuard 握手端点探测
-crates/warpgen-web/     axum Web 服务、登录、SQLite、SSE
+crates/warpgen-bin/      axum Web 服务、鉴权、SQLite、SSE；编译产物 warpgen
 crates/warpgen-wg/      独立 WireGuard 出站（boringtun + smoltcp 用户态栈，
                         WARP reserved/client_id 写入包头）
 crates/warpgen-client/  客户端运行时：mixed / tproxy 入站、warp / direct 出站、
@@ -55,39 +55,37 @@ POST /api/tunnel/policy   { policy: warp|direct|block }   # 运行时切换默�
 
 ## Web 服务
 
-数据加密密钥随数据库走：**首次启动自动生成并写入数据库**，之后运行只需 `warpgen.db`，无需任何环境变量。仅首次创建管理员时设置一个密码：
+**默认免登录**：不设置 `WARPGEN_ADMIN_PASS` 即可直接启动，面板无需登录；数据加密密钥首次自动生成并写入数据库，之后运行只需 `warpgen.db`，零环境变量。
 
 ```bash
-export WARPGEN_ADMIN_USER=admin
-export WARPGEN_ADMIN_PASS='a-strong-password'   # 仅首次，写入数据库后不再需要
-./target/release/warpgen-web                     # 默认监听 127.0.0.1:8080，数据库 ./warpgen.db
+./target/release/warpgen       # 默认监听 0.0.0.0:8080，数据库 ./warpgen.db，免登录
 ```
 
-之后重启（密码、密钥、全部配置都在库里）：
+若需要登录鉴权，首次启动时设置管理员密码。密码写入数据库后，**鉴权状态由库中是否有用户决定**——之后即使去掉该变量重启，也会继续保持鉴权（不会静默退回免登录）：
 
 ```bash
-./target/release/warpgen-web                     # 零环境变量即可运行
+WARPGEN_ADMIN_PASS='a-strong-password' ./target/release/warpgen
 ```
 
-全部环境变量（仅首次部署需要设置，之后可全部省略）：
+全部环境变量：
 
 | 变量 | 必需 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `WARPGEN_ADMIN_PASS` | 首次是 | 无 | 初始管理员密码，首次写入数据库后不再需要 |
-| `WARPGEN_ADMIN_USER` | 否 | `admin` | 初始管理员用户名 |
+| `WARPGEN_ADMIN_PASS` | 否 | 无 | 设置则启用登录鉴权；首次会创建管理员并写入数据库。不设即免登录 |
+| `WARPGEN_ADMIN_USER` | 否 | `admin` | 初始管理员用户名（仅在启用鉴权且首次创建时用到） |
 | `WARPGEN_DATA_KEY` | 否 | 自动生成 | 兼容旧部署的 64 位十六进制密钥；仅当库中没有 key 时读取并写入数据库 |
-| `WARPGEN_BIND` | 否 | `127.0.0.1:8080` | 监听地址 |
+| `WARPGEN_BIND` | 否 | `0.0.0.0:8080` | 监听地址 |
 | `WARPGEN_DB` | 否 | `sqlite://warpgen.db` | SQLite 连接 URL |
 | `WARPGEN_SECURE_COOKIE` | 否 | `false` | HTTPS 部署时设为 `true`，给 Cookie 加 `Secure` |
 
 编译与启动：
 
 ```bash
-cargo build --release           # default-members = warpgen-web，只产出一个二进制
-./target/release/warpgen-web
+cargo build --release           # default-members = warpgen-bin，只产出一个二进制 warpgen
+./target/release/warpgen
 ```
 
-打开 `http://127.0.0.1:8080`，登录后可以：
+打开 `http://<主机>:8080`（默认免登录；启用鉴权时需先登录）可以：
 
 - 生成配置并下载 sing-box JSON
 - 用真实 WireGuard 握手扫描 Cloudflare WARP 端点
@@ -132,7 +130,8 @@ GET  /api/events                SSE
 - 数据库文件丢失 = 一切丢失；`settings.data_key` 被删或改动 = 原有加密字段无法解开。
 - 密码使用 Argon2 哈希；session token 只存 SHA-256。
 - Cookie 带 `HttpOnly`、`SameSite=Strict`，HTTPS 部署时加 `Secure`。
-- 默认只监听 `127.0.0.1`，公网访问应通过反向代理。
+- **默认监听 `0.0.0.0:8080` 且免登录**：任何能访问到端口的人都能操作面板（生成配置、启停隧道、删配置）。公网部署务必设置 `WARPGEN_ADMIN_PASS` 启用鉴权，并置于反向代理 / 防火墙之后。
+- 代理环境若不能联网拉依赖，编译/生成时可给 cargo 或面板设置 HTTP 代理。
 
 ## 已知限制
 
@@ -145,5 +144,5 @@ GET  /api/events                SSE
 
 ```bash
 cargo test -p warpgen-core -p warpgen-scan
-cargo build --release            # 验证只产出一个二进制：target/release/warpgen-web
+cargo build --release            # 验证只产出一个二进制：target/release/warpgen
 ```

@@ -79,6 +79,8 @@ struct AppState {
     event_tx: broadcast::Sender<JobEvent>,
     settings: Arc<RwLock<RuntimeSettings>>,
     tunnel: Arc<RwLock<TunnelState>>,
+    /// true 表示启用登录鉴权（设置了 WARPGEN_ADMIN_PASS）；false 为免登录模式
+    auth_required: bool,
 }
 
 /// 运行中的隧道（warpgen-client 句柄）+ 展示信息。
@@ -269,27 +271,34 @@ async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow:
     Ok(())
 }
 
-async fn init_admin(pool: &SqlitePool) -> anyhow::Result<()> {
+/// 初始化管理员并返回是否启用鉴权。
+/// 鉴权状态的唯一真相源是「users 表是否非空」：
+/// - 库里已有用户 → 继续鉴权（即使本次未设 WARPGEN_ADMIN_PASS，也不会静默退回免登录）；
+/// - 库里无用户且设置了 WARPGEN_ADMIN_PASS → 创建首启用户并启用鉴权；
+/// - 库里无用户且未设密码 → 免登录模式。
+async fn init_admin(pool: &SqlitePool) -> anyhow::Result<bool> {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(pool)
         .await?;
-    if count > 0 {
-        return Ok(());
+    if count == 0 {
+        if let Ok(password) = std::env::var("WARPGEN_ADMIN_PASS") {
+            let username = std::env::var("WARPGEN_ADMIN_USER").unwrap_or_else(|_| "admin".into());
+            let salt = SaltString::generate(&mut HashOsRng);
+            let hash = Argon2::default()
+                .hash_password(password.as_bytes(), &salt)?
+                .to_string();
+            sqlx::query("INSERT INTO users(username, password_hash, created_at) VALUES(?, ?, ?)")
+                .bind(username)
+                .bind(hash)
+                .bind(now_str())
+                .execute(pool)
+                .await?;
+        }
     }
-    let username = std::env::var("WARPGEN_ADMIN_USER").unwrap_or_else(|_| "admin".into());
-    let password = std::env::var("WARPGEN_ADMIN_PASS")
-        .map_err(|_| anyhow::anyhow!("WARPGEN_ADMIN_PASS must be set for first run"))?;
-    let salt = SaltString::generate(&mut HashOsRng);
-    let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)?
-        .to_string();
-    sqlx::query("INSERT INTO users(username, password_hash, created_at) VALUES(?, ?, ?)")
-        .bind(username)
-        .bind(hash)
-        .bind(now_str())
-        .execute(pool)
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(pool)
         .await?;
-    Ok(())
+    Ok(count > 0)
 }
 
 async fn insert_job(pool: &SqlitePool, id: &str, kind: &str) -> anyhow::Result<()> {
@@ -330,6 +339,10 @@ fn broadcast_event(tx: &broadcast::Sender<JobEvent>, job_id: &str, event: &str, 
 
 async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
+    // 免登录模式：所有 API 直接放行
+    if !state.auth_required {
+        return next.run(req).await;
+    }
     if !path.starts_with("/api/") || path == "/api/login" {
         return next.run(req).await;
     }
@@ -357,6 +370,11 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
         Some(expires) if expires > chrono::Utc::now().timestamp() => next.run(req).await,
         _ => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
     }
+}
+
+/// 公开端点：告诉前端当前是否需要登录。
+async fn auth_mode(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "auth_required": state.auth_required }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -845,7 +863,7 @@ async fn index_html() -> axum::response::Html<&'static str> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warpgen_web=info".into()))
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warpgen_bin=info".into()))
         .with(tracing_subscriber::fmt::layer())
         .init();
 
@@ -859,7 +877,8 @@ async fn main() -> anyhow::Result<()> {
     sqlx::migrate!("../../migrations").run(&pool).await?;
     // 密钥随数据库走：库里没有时才回退到环境变量或首次生成。
     let key = resolve_data_key(&pool).await?;
-    init_admin(&pool).await?;
+    // 鉴权状态以 users 表为准（见 init_admin），避免去掉环境变量后静默变免登录。
+    let auth_required = init_admin(&pool).await?;
     let settings = load_settings(&pool).await?;
     let (event_tx, _) = broadcast::channel(4096);
 
@@ -869,6 +888,7 @@ async fn main() -> anyhow::Result<()> {
         event_tx,
         settings: Arc::new(RwLock::new(settings)),
         tunnel: Arc::new(RwLock::new(TunnelState::default())),
+        auth_required,
     };
 
     let protected = Router::new()
@@ -889,14 +909,15 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/api/login", post(login))
+        .route("/api/auth-mode", get(auth_mode))
         .merge(protected)
         .fallback(index_html)
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
-    let bind = std::env::var("WARPGEN_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let bind = std::env::var("WARPGEN_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!("warpgen-web listening on {bind}");
+    tracing::info!("warpgen listening on {bind}");
     axum::serve(listener, app).await?;
     Ok(())
 }
