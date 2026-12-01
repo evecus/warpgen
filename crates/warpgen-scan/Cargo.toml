@@ -1,0 +1,21 @@
+[package]
+name = "warpgen-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake2 = "0.10"
+chacha20poly1305 = "0.10"
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["net", "time", "sync", "rt"] }
+tracing = "0.1"
+warpgen-core = { path = "../warpgen-core" }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }

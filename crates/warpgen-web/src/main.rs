@@ -1,0 +1,902 @@
+use std::{sync::Arc, time::Duration};
+
+use aes_gcm::{
+    AeadCore, Aes256Gcm,
+    aead::{Aead, OsRng as AeadOsRng, Payload},
+};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use axum::{
+    Json, Router,
+    extract::{Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}},
+    routing::{delete, get, post},
+};
+use password_hash::{SaltString, rand_core::OsRng as HashOsRng};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}};
+use std::str::FromStr;
+use tokio::sync::{RwLock, broadcast, mpsc};
+use futures_util::stream::unfold;
+use tower_http::trace::TraceLayer;
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use warpgen_core::{RegisterOptions, register};
+use warpgen_scan::{ProbeIdentity, ScanEvent, ScanOptions, scan as run_scan};
+
+#[derive(Debug, Clone, Serialize)]
+struct JobEvent {
+    job_id: String,
+    event: String,
+    data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct RuntimeSettings {
+    proxy: Option<String>,
+    api_hosts: Vec<String>,
+    scan_ports: Vec<u16>,
+    scan_concurrency: usize,
+    tls_fragment: bool,
+    tunnel_mixed_bind: String,
+    tunnel_tproxy_bind: String,
+    tunnel_outbound: String,
+    tunnel_rules: Vec<String>,
+    tunnel_dns_servers: Vec<String>,
+    tunnel_dns_hijack_bind: String,
+    tunnel_sniff: bool,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            proxy: None,
+            api_hosts: vec![
+                "api.cloudflareclient.com".into(),
+                "api.devices.cloudflare.com".into(),
+            ],
+            scan_ports: vec![2408, 500, 1701, 4500],
+            scan_concurrency: 64,
+            tls_fragment: false,
+            tunnel_mixed_bind: "127.0.0.1:2080".into(),
+            tunnel_tproxy_bind: String::new(),
+            tunnel_outbound: "warp".into(),
+            tunnel_rules: Vec::new(),
+            tunnel_dns_servers: Vec::new(),
+            tunnel_dns_hijack_bind: String::new(),
+            tunnel_sniff: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    pool: SqlitePool,
+    data_key: Arc<[u8; 32]>,
+    event_tx: broadcast::Sender<JobEvent>,
+    settings: Arc<RwLock<RuntimeSettings>>,
+    tunnel: Arc<RwLock<TunnelState>>,
+}
+
+/// 运行中的隧道（warpgen-client 句柄）+ 展示信息。
+struct TunnelState {
+    handle: Option<warpgen_client::ClientHandle>,
+    config_name: Option<String>,
+    started_at: Option<String>,
+}
+
+impl Default for TunnelState {
+    fn default() -> Self {
+        Self {
+            handle: None,
+            config_name: None,
+            started_at: None,
+        }
+    }
+}
+
+fn now_str() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    hex::encode(Sha256::digest(input))
+}
+
+/// 解析数据加密密钥：数据库优先；库里没有时兼容旧部署的环境变量，
+/// 否则首次随机生成并写入 settings 表，使后续运行只需数据库文件。
+async fn resolve_data_key(pool: &SqlitePool) -> anyhow::Result<[u8; 32]> {
+    let from_db: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'data_key'")
+        .fetch_optional(pool)
+        .await?;
+
+    let key_hex = match from_db {
+        Some(v) => v,
+        None => {
+            let generated = match std::env::var("WARPGEN_DATA_KEY") {
+                Ok(v) => v,
+                Err(_) => random_hex(32),
+            };
+            // 启动即校验，避免把坏密钥写进库
+            let bytes = hex::decode(&generated)?;
+            if bytes.len() != 32 {
+                anyhow::bail!("data key must be 32 bytes (64 hex chars)");
+            }
+            sqlx::query("INSERT INTO settings(key, value) VALUES('data_key', ?)")
+                .bind(&generated)
+                .execute(pool)
+                .await?;
+            generated
+        }
+    };
+
+    let bytes = hex::decode(&key_hex)?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("data key in database must be 32 bytes (64 hex chars)"))
+}
+
+fn encrypt_field(key: &[u8; 32], plaintext: &[u8]) -> anyhow::Result<String> {
+    let cipher = <Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key)?;
+    let nonce = Aes256Gcm::generate_nonce(&mut AeadOsRng);
+    let ciphertext = cipher
+        .encrypt(&nonce, Payload { msg: plaintext, aad: b"warpgen" })
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    Ok(format!("{}:{}", hex::encode(nonce), hex::encode(ciphertext)))
+}
+
+fn decrypt_field(key: &[u8; 32], value: &str) -> anyhow::Result<Vec<u8>> {
+    let (nonce, ciphertext) = value
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("invalid encrypted field"))?;
+    let nonce = hex::decode(nonce)?;
+    let ciphertext = hex::decode(ciphertext)?;
+    let cipher = <Aes256Gcm as aes_gcm::KeyInit>::new_from_slice(key)?;
+    cipher
+        .decrypt(
+            aes_gcm::Nonce::from_slice(&nonce),
+            Payload { msg: &ciphertext, aad: b"warpgen" },
+        )
+        .map_err(|_| anyhow::anyhow!("decryption failed"))
+}
+
+async fn load_settings(pool: &SqlitePool) -> anyhow::Result<RuntimeSettings> {
+    let mut settings = RuntimeSettings::default();
+    let rows = sqlx::query("SELECT key, value FROM settings").fetch_all(pool).await?;
+    for row in rows {
+        let key: String = row.try_get("key")?;
+        let value: String = row.try_get("value")?;
+        match key.as_str() {
+            "proxy" => settings.proxy = serde_json::from_str(&value).ok(),
+            "api_hosts" => {
+                settings.api_hosts = serde_json::from_str(&value).unwrap_or(settings.api_hosts)
+            }
+            "scan_ports" => {
+                settings.scan_ports = serde_json::from_str(&value).unwrap_or(settings.scan_ports)
+            }
+            "scan_concurrency" => {
+                settings.scan_concurrency =
+                    serde_json::from_str(&value).unwrap_or(settings.scan_concurrency)
+            }
+            "tls_fragment" => {
+                settings.tls_fragment = serde_json::from_str(&value).unwrap_or(settings.tls_fragment)
+            }
+            "tunnel_mixed_bind" => {
+                settings.tunnel_mixed_bind =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_mixed_bind)
+            }
+            "tunnel_tproxy_bind" => {
+                settings.tunnel_tproxy_bind =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_tproxy_bind)
+            }
+            "tunnel_outbound" => {
+                settings.tunnel_outbound =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_outbound)
+            }
+            "tunnel_rules" => {
+                settings.tunnel_rules = serde_json::from_str(&value).unwrap_or(settings.tunnel_rules)
+            }
+            "tunnel_dns_servers" => {
+                settings.tunnel_dns_servers =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_dns_servers)
+            }
+            "tunnel_dns_hijack_bind" => {
+                settings.tunnel_dns_hijack_bind =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_dns_hijack_bind)
+            }
+            "tunnel_sniff" => {
+                settings.tunnel_sniff = serde_json::from_str(&value).unwrap_or(settings.tunnel_sniff)
+            }
+            "data_key" => {} // 加密密钥由 resolve_data_key 单独处理，不进 settings 内存结构
+            _ => {}
+        }
+    }
+    Ok(settings)
+}
+
+async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow::Result<()> {
+    let entries = [
+        ("proxy", serde_json::to_string(&settings.proxy)?),
+        ("api_hosts", serde_json::to_string(&settings.api_hosts)?),
+        ("scan_ports", serde_json::to_string(&settings.scan_ports)?),
+        (
+            "scan_concurrency",
+            serde_json::to_string(&settings.scan_concurrency)?,
+        ),
+        ("tls_fragment", serde_json::to_string(&settings.tls_fragment)?),
+        (
+            "tunnel_mixed_bind",
+            serde_json::to_string(&settings.tunnel_mixed_bind)?,
+        ),
+        (
+            "tunnel_tproxy_bind",
+            serde_json::to_string(&settings.tunnel_tproxy_bind)?,
+        ),
+        (
+            "tunnel_outbound",
+            serde_json::to_string(&settings.tunnel_outbound)?,
+        ),
+        ("tunnel_rules", serde_json::to_string(&settings.tunnel_rules)?),
+        (
+            "tunnel_dns_servers",
+            serde_json::to_string(&settings.tunnel_dns_servers)?,
+        ),
+        (
+            "tunnel_dns_hijack_bind",
+            serde_json::to_string(&settings.tunnel_dns_hijack_bind)?,
+        ),
+        ("tunnel_sniff", serde_json::to_string(&settings.tunnel_sniff)?),
+    ];
+    for (key, value) in entries {
+        sqlx::query(
+            "INSERT INTO settings(key, value) VALUES(?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn init_admin(pool: &SqlitePool) -> anyhow::Result<()> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(pool)
+        .await?;
+    if count > 0 {
+        return Ok(());
+    }
+    let username = std::env::var("WARPGEN_ADMIN_USER").unwrap_or_else(|_| "admin".into());
+    let password = std::env::var("WARPGEN_ADMIN_PASS")
+        .map_err(|_| anyhow::anyhow!("WARPGEN_ADMIN_PASS must be set for first run"))?;
+    let salt = SaltString::generate(&mut HashOsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)?
+        .to_string();
+    sqlx::query("INSERT INTO users(username, password_hash, created_at) VALUES(?, ?, ?)")
+        .bind(username)
+        .bind(hash)
+        .bind(now_str())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn insert_job(pool: &SqlitePool, id: &str, kind: &str) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO jobs(id, kind, status, created_at) VALUES(?, ?, 'running', ?)")
+        .bind(id)
+        .bind(kind)
+        .bind(now_str())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn finish_job(pool: &SqlitePool, id: &str, detail: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE jobs SET status = 'done', detail = ? WHERE id = ?")
+        .bind(detail)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn fail_job(pool: &SqlitePool, id: &str, detail: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE jobs SET status = 'failed', detail = ? WHERE id = ?")
+        .bind(detail)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+fn broadcast_event(tx: &broadcast::Sender<JobEvent>, job_id: &str, event: &str, data: serde_json::Value) {
+    let _ = tx.send(JobEvent {
+        job_id: job_id.to_string(),
+        event: event.to_string(),
+        data,
+    });
+}
+
+async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if !path.starts_with("/api/") || path == "/api/login" {
+        return next.run(req).await;
+    }
+    let cookie = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let token = cookie
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("warpgen_session="))
+        .unwrap_or("");
+    if token.is_empty() {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let token_hash = sha256_hex(token.as_bytes());
+    let valid: Option<i64> = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token_hash = ?")
+        .bind(&token_hash)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+    match valid {
+        Some(expires) if expires > chrono::Utc::now().timestamp() => next.run(req).await,
+        _ => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn login(State(state): State<AppState>, Json(body): Json<LoginRequest>) -> Response {
+    let hash: Option<String> = match sqlx::query_scalar("SELECT password_hash FROM users WHERE username = ?")
+        .bind(&body.username)
+        .fetch_optional(&state.pool)
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Some(stored) = hash else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "bad credentials"}))).into_response();
+    };
+    let parsed: PasswordHash<'_> = match PasswordHash::new(&stored) {
+        Ok(v) => v,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if Argon2::default()
+        .verify_password(body.password.as_bytes(), &parsed)
+        .is_err()
+    {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "bad credentials"}))).into_response();
+    }
+
+    let token = random_hex(32);
+    let token_hash = sha256_hex(token.as_bytes());
+    let expires = chrono::Utc::now().timestamp() + 86400;
+    if sqlx::query("INSERT INTO sessions(token_hash, user_id, expires_at) VALUES(?, 1, ?)")
+        .bind(&token_hash)
+        .bind(expires)
+        .execute(&state.pool)
+        .await
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    let secure = std::env::var("WARPGEN_SECURE_COOKIE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let cookie = format!(
+        "warpgen_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400{}",
+        if secure { "; Secure" } else { "" }
+    );
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        headers.insert(header::SET_COOKIE, value);
+    }
+    (headers, Json(serde_json::json!({"ok": true}))).into_response()
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("warpgen_session=")))
+    {
+        let token_hash = sha256_hex(token.as_bytes());
+        let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(&token_hash)
+            .execute(&state.pool)
+            .await;
+    }
+    let mut response_headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str("warpgen_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0") {
+        response_headers.insert(header::SET_COOKIE, value);
+    }
+    (response_headers, Json(serde_json::json!({"ok": true}))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateRequest {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn generate(State(state): State<AppState>, Json(body): Json<GenerateRequest>) -> Response {
+    let job_id = random_hex(16);
+    if insert_job(&state.pool, &job_id, "generate").await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let settings = state.settings.read().await.clone();
+    let pool = state.pool.clone();
+    let key = state.data_key.clone();
+    let tx = state.event_tx.clone();
+    let task_job_id = job_id.clone();
+    let name = body
+        .name
+        .unwrap_or_else(|| format!("warp-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+
+    tokio::spawn(async move {
+        let options = RegisterOptions {
+            proxy: settings.proxy.filter(|s| !s.is_empty()),
+            api_hosts: settings.api_hosts,
+        };
+        match register(&options).await {
+            Ok(identity) => match identity.to_singbox() {
+                Ok(config) => {
+                    let config_text = serde_json::to_string_pretty(&config).unwrap_or_default();
+                    let private_enc = encrypt_field(&key, identity.private_key.as_bytes()).unwrap_or_default();
+                    let token_enc = encrypt_field(&key, identity.token.as_bytes()).unwrap_or_default();
+                    let license_enc = encrypt_field(&key, identity.license.as_bytes()).unwrap_or_default();
+                    let endpoint = identity.endpoint.clone();
+                    let result = sqlx::query(
+                        "INSERT INTO configs(name, singbox_json, private_key_enc, token_enc, license_enc, endpoint, created_at) \
+                         VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(name)
+                    .bind(&config_text)
+                    .bind(private_enc)
+                    .bind(token_enc)
+                    .bind(license_enc)
+                    .bind(endpoint)
+                    .bind(now_str())
+                    .execute(&pool)
+                    .await;
+                    match result {
+                        Ok(_) => {
+                            let _ = finish_job(&pool, &task_job_id, "generated").await;
+                            broadcast_event(&tx, &task_job_id, "done", serde_json::json!({"ok": true}));
+                        }
+                        Err(e) => {
+                            let _ = fail_job(&pool, &task_job_id, &e.to_string()).await;
+                            broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": e.to_string()}));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = fail_job(&pool, &task_job_id, &e.to_string()).await;
+                    broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": e.to_string()}));
+                }
+            },
+            Err(e) => {
+                let _ = fail_job(&pool, &task_job_id, &e.to_string()).await;
+                broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": e.to_string()}));
+            }
+        }
+    });
+
+    Json(serde_json::json!({"job_id": job_id})).into_response()
+}
+
+async fn list_configs(State(state): State<AppState>) -> Response {
+    let rows = match sqlx::query(
+        "SELECT id, name, endpoint, created_at FROM configs ORDER BY id DESC LIMIT 100",
+    )
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(serde_json::json!({
+            "id": row.try_get::<i64, _>("id").unwrap_or(0),
+            "name": row.try_get::<String, _>("name").unwrap_or_default(),
+            "endpoint": row.try_get::<String, _>("endpoint").unwrap_or_default(),
+            "created_at": row.try_get::<String, _>("created_at").unwrap_or_default(),
+        }));
+    }
+    Json(serde_json::json!(items)).into_response()
+}
+
+async fn download_config(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let text: Option<String> = sqlx::query_scalar("SELECT singbox_json FROM configs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+    match text {
+        Some(text) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=warp-singbox.json"),
+            ],
+            text,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn delete_config(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match sqlx::query("DELETE FROM configs WHERE id = ?")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn latest_identity(pool: &SqlitePool, key: &[u8; 32]) -> anyhow::Result<ProbeIdentity> {
+    let row = sqlx::query("SELECT singbox_json, private_key_enc FROM configs ORDER BY id DESC LIMIT 1")
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no config available; generate one first"))?;
+    let json: serde_json::Value = serde_json::from_str(&row.try_get::<String, _>("singbox_json")?)?;
+    let private_enc: String = row.try_get("private_key_enc")?;
+    let private_b64 = String::from_utf8(decrypt_field(key, &private_enc)?)?;
+    let peer = json["peer_public_key"].as_str().unwrap_or_default();
+    let reserved: Vec<u8> = serde_json::from_value(json["reserved"].clone()).unwrap_or_default();
+    ProbeIdentity::from_parts(&private_b64, peer, &reserved)
+}
+
+async fn scan_endpoints(State(state): State<AppState>) -> Response {
+    let identity = match latest_identity(&state.pool, &state.data_key).await {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+        }
+    };
+    let job_id = random_hex(16);
+    if insert_job(&state.pool, &job_id, "scan").await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let settings = state.settings.read().await.clone();
+    let options = ScanOptions {
+        ports: settings.scan_ports,
+        attempts: 1,
+        timeout: Duration::from_millis(800),
+        concurrency: settings.scan_concurrency.max(1),
+        include_ipv6_sample: true,
+    };
+    let pool = state.pool.clone();
+    let event_tx = state.event_tx.clone();
+    let event_tx_task = event_tx.clone();
+    let job_id_forward = job_id.clone();
+    let pool_forward = pool.clone();
+    let job_id_task = job_id.clone();
+    let pool_task = pool.clone();
+
+    let (tx, mut rx) = mpsc::channel(2048);
+    let handle = tokio::spawn(async move {
+        if let Err(e) = run_scan(identity, options, tx).await {
+            let _ = fail_job(&pool_task, &job_id_task, &e.to_string()).await;
+            broadcast_event(&event_tx_task, &job_id_task, "error", serde_json::json!({"error": e.to_string()}));
+        } else {
+            let _ = finish_job(&pool_task, &job_id_task, "scan complete").await;
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let name = match &event {
+                ScanEvent::Started { .. } => "started",
+                ScanEvent::Progress { .. } => "progress",
+                ScanEvent::Found { .. } => "found",
+                ScanEvent::Finished { .. } => "finished",
+                ScanEvent::Error { .. } => "error",
+            };
+            if let ScanEvent::Found { host, port, rtt_ms } = &event {
+                let _ = sqlx::query(
+                    "INSERT INTO endpoints(host, port, rtt_ms, last_seen) VALUES(?, ?, ?, ?) \
+                     ON CONFLICT(host, port) DO UPDATE SET rtt_ms = excluded.rtt_ms, last_seen = excluded.last_seen",
+                )
+                .bind(host)
+                .bind(*port as i64)
+                .bind(*rtt_ms as i64)
+                .bind(now_str())
+                .execute(&pool_forward)
+                .await;
+            }
+            broadcast_event(
+                &event_tx,
+                &job_id_forward,
+                name,
+                serde_json::to_value(&event).unwrap_or_default(),
+            );
+        }
+        let _ = handle.await;
+    });
+
+    Json(serde_json::json!({"job_id": job_id})).into_response()
+}
+
+async fn list_endpoints(State(state): State<AppState>) -> Response {
+    let rows = match sqlx::query(
+        "SELECT host, port, rtt_ms, last_seen FROM endpoints ORDER BY rtt_ms ASC LIMIT 50",
+    )
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(serde_json::json!({
+            "host": row.try_get::<String, _>("host").unwrap_or_default(),
+            "port": row.try_get::<i64, _>("port").unwrap_or(0),
+            "rtt_ms": row.try_get::<i64, _>("rtt_ms").unwrap_or(0),
+            "last_seen": row.try_get::<String, _>("last_seen").unwrap_or_default(),
+        }));
+    }
+    Json(serde_json::json!(items)).into_response()
+}
+
+async fn events(
+    State(state): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let rx = state.event_tx.subscribe();
+    let stream = unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let data = serde_json::to_string(&event).unwrap_or_default();
+                    let item = Ok(Event::default().event("job").data(data));
+                    return Some((item, rx));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn get_settings(State(state): State<AppState>) -> Response {
+    let settings = state.settings.read().await;
+    Json(serde_json::json!({
+        "proxy": settings.proxy,
+        "api_hosts": settings.api_hosts,
+        "scan_ports": settings.scan_ports,
+        "scan_concurrency": settings.scan_concurrency,
+        "tls_fragment": settings.tls_fragment,
+        "tunnel_mixed_bind": settings.tunnel_mixed_bind,
+        "tunnel_tproxy_bind": settings.tunnel_tproxy_bind,
+        "tunnel_outbound": settings.tunnel_outbound,
+        "tunnel_rules": settings.tunnel_rules,
+        "tunnel_dns_servers": settings.tunnel_dns_servers,
+        "tunnel_dns_hijack_bind": settings.tunnel_dns_hijack_bind,
+        "tunnel_sniff": settings.tunnel_sniff,
+    }))
+    .into_response()
+}
+
+async fn update_settings(
+    State(state): State<AppState>,
+    Json(body): Json<RuntimeSettings>,
+) -> Response {
+    if body.scan_ports.iter().any(|p| *p == 0) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid port"}))).into_response();
+    }
+    let mut settings = state.settings.write().await;
+    *settings = body.clone();
+    if save_settings(&state.pool, &body).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Json(serde_json::json!({"ok": true})).into_response()
+}
+
+// ── 隧道（warpgen-client 运行时）─────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct TunnelStartRequest {
+    config_id: i64,
+}
+
+async fn tunnel_start(
+    State(state): State<AppState>,
+    Json(body): Json<TunnelStartRequest>,
+) -> Response {
+    let mut st = state.tunnel.write().await;
+    if st.handle.is_some() {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "tunnel already running"}))).into_response();
+    }
+    let row = sqlx::query("SELECT name, singbox_json FROM configs WHERE id = ?")
+        .bind(body.config_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+    let Some((name, singbox_json)) = row.map(|r| (
+        r.try_get::<String, _>("name").unwrap_or_default(),
+        r.try_get::<String, _>("singbox_json").unwrap_or_default(),
+    )) else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "config not found"}))).into_response();
+    };
+    let warp: serde_json::Value = match serde_json::from_str(&singbox_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("bad config: {e}")}))).into_response();
+        }
+    };
+
+    let settings = state.settings.read().await.clone();
+    let cfg = warpgen_client::ClientConfig {
+        warp: Some(warp),
+        mixed_bind: Some(settings.tunnel_mixed_bind.clone()).filter(|s| !s.is_empty()),
+        tproxy_bind: Some(settings.tunnel_tproxy_bind.clone()).filter(|s| !s.is_empty()),
+        outbound: Some(settings.tunnel_outbound.clone()),
+        rules: settings.tunnel_rules.clone(),
+        dns_servers: settings.tunnel_dns_servers.clone(),
+        dns_hijack_bind: Some(settings.tunnel_dns_hijack_bind.clone()).filter(|s| !s.is_empty()),
+        sniff: settings.tunnel_sniff,
+        base_dir: None,
+    };
+
+    match warpgen_client::start(cfg).await {
+        Ok(handle) => {
+            st.handle = Some(handle);
+            st.config_name = Some(name);
+            st.started_at = Some(now_str());
+            Json(serde_json::json!({"ok": true})).into_response()
+        }
+        Err(e) => {
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response()
+        }
+    }
+}
+
+async fn tunnel_stop(State(state): State<AppState>) -> Response {
+    let mut st = state.tunnel.write().await;
+    if let Some(handle) = st.handle.take() {
+        handle.stop().await;
+    }
+    st.config_name = None;
+    st.started_at = None;
+    Json(serde_json::json!({"ok": true})).into_response()
+}
+
+async fn tunnel_status(State(state): State<AppState>) -> Response {
+    let st = state.tunnel.read().await;
+    let policy = match &st.handle {
+        Some(h) => h.default_policy().await.as_str().to_string(),
+        None => state.settings.read().await.tunnel_outbound.clone(),
+    };
+    Json(serde_json::json!({
+        "running": st.handle.is_some(),
+        "config_name": st.config_name,
+        "started_at": st.started_at,
+        "policy": policy,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct TunnelPolicyRequest {
+    policy: String,
+}
+
+/// 运行时切换默认出站策略（不影响已建立的连接）。
+async fn tunnel_policy(
+    State(state): State<AppState>,
+    Json(body): Json<TunnelPolicyRequest>,
+) -> Response {
+    let Some(policy) = warpgen_client::Policy::parse(&body.policy) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "unknown policy"}))).into_response();
+    };
+    let st = state.tunnel.write().await;
+    match &st.handle {
+        Some(h) => {
+            h.set_default_policy(policy).await;
+            Json(serde_json::json!({"ok": true, "policy": policy.as_str()})).into_response()
+        }
+        None => {
+            // 未运行时只更新偏好设置。
+            let mut settings = state.settings.write().await;
+            settings.tunnel_outbound = policy.as_str().to_string();
+            let _ = save_settings(&state.pool, &settings).await;
+            Json(serde_json::json!({"ok": true, "policy": policy.as_str(), "note": "saved as preference"})).into_response()
+        }
+    }
+}
+
+/// 面板 HTML 直接编译进二进制，运行期不依赖任何外部静态目录。
+async fn index_html() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("../static/index.html"))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warpgen_web=info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let db_url = std::env::var("WARPGEN_DB").unwrap_or_else(|_| "sqlite://warpgen.db".into());
+    let db_opts = SqliteConnectOptions::from_str(&db_url)?
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(db_opts)
+        .await?;
+    sqlx::migrate!("../../migrations").run(&pool).await?;
+    // 密钥随数据库走：库里没有时才回退到环境变量或首次生成。
+    let key = resolve_data_key(&pool).await?;
+    init_admin(&pool).await?;
+    let settings = load_settings(&pool).await?;
+    let (event_tx, _) = broadcast::channel(4096);
+
+    let state = AppState {
+        pool,
+        data_key: Arc::new(key),
+        event_tx,
+        settings: Arc::new(RwLock::new(settings)),
+        tunnel: Arc::new(RwLock::new(TunnelState::default())),
+    };
+
+    let protected = Router::new()
+        .route("/api/generate", post(generate))
+        .route("/api/configs", get(list_configs))
+        .route("/api/configs/:id", delete(delete_config))
+        .route("/api/configs/:id/download", get(download_config))
+        .route("/api/scan", post(scan_endpoints))
+        .route("/api/endpoints", get(list_endpoints))
+        .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/tunnel/start", post(tunnel_start))
+        .route("/api/tunnel/stop", post(tunnel_stop))
+        .route("/api/tunnel/status", get(tunnel_status))
+        .route("/api/tunnel/policy", post(tunnel_policy))
+        .route("/api/events", get(events))
+        .route("/api/logout", post(logout))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+
+    let app = Router::new()
+        .route("/api/login", post(login))
+        .merge(protected)
+        .fallback(index_html)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    let bind = std::env::var("WARPGEN_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    tracing::info!("warpgen-web listening on {bind}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}

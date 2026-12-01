@@ -1,0 +1,26 @@
+[package]
+name = "warpgen-wg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+boringtun = { version = "0.7", default-features = false }
+futures = "0.3"
+ipnet = "2.9"
+rand = "0.8"
+serde_json = "1"
+smoltcp = { version = "0.13", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-tcp-cubic",
+    "socket-udp",
+] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

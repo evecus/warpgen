@@ -1,0 +1,206 @@
+//! warpgen-client：WARP 客户端运行时。
+//!
+//! 模块划分：
+//! - [`outbound`]：出站抽象（`OutboundDialer`）+ 全局管理器（warp / direct）
+//! - [`inbound`]：入站（mixed：HTTP CONNECT + SOCKS4/4a/5；tproxy：Linux 透明代理）
+//! - [`router`]：分流规则（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / MATCH）
+//! - [`dns`]：DNS 解析器（UDP 上游 + 缓存）与 53 端口劫持转发
+//!
+//! ```text
+//! mixed / tproxy 入站
+//!   └─ router 决策（域名/IP 规则 → warp / direct / block）
+//!        ├─ direct 出站
+//!        └─ warp 出站（warpgen-wg：smoltcp 栈 + boringtun）
+//! ```
+
+pub mod dns;
+pub mod inbound;
+pub mod outbound;
+pub mod router;
+pub mod sniff;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::watch;
+
+/// 出站策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    /// 走 WARP 隧道。
+    Warp,
+    /// 直连。
+    Direct,
+    /// 拒绝。
+    Block,
+}
+
+impl Policy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "warp" | "proxy" => Some(Self::Warp),
+            "direct" => Some(Self::Direct),
+            "block" | "reject" => Some(Self::Block),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Warp => "warp",
+            Self::Direct => "direct",
+            Self::Block => "block",
+        }
+    }
+}
+
+/// 客户端整体配置。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClientConfig {
+    /// WARP 身份（sing-box wireguard outbound JSON 可直接反序列化到 `warp` 字段）。
+    #[serde(default)]
+    pub warp: Option<serde_json::Value>,
+    /// mixed（HTTP + SOCKS）监听地址。
+    #[serde(default)]
+    pub mixed_bind: Option<String>,
+    /// Linux tproxy TCP/UDP 监听地址。
+    #[serde(default)]
+    pub tproxy_bind: Option<String>,
+    /// 默认出站策略（规则未命中时生效）。
+    #[serde(default)]
+    pub outbound: Option<String>,
+    /// 分流规则，如 `"DOMAIN-SUFFIX,cn,direct"`、`"IP-CIDR,10.0.0.0/8,direct"`、`"MATCH,warp"`。
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// DNS 上游（UDP 53），如 `1.1.1.1`、`8.8.8.8:53`。
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    /// DNS 劫持监听（UDP），如 `127.0.0.1:5353`；tproxy 场景可配合 iptables 把 53 转进来。
+    #[serde(default)]
+    pub dns_hijack_bind: Option<String>,
+    /// 协议嗅探（TLS SNI / HTTP Host / QUIC SNI），默认开启。
+    #[serde(default = "default_true")]
+    pub sniff: bool,
+    /// RULE-SET 相对路径的基准目录（独立二进制从配置文件解析时自动填入）。
+    #[serde(default)]
+    pub base_dir: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 运行中的客户端句柄；显式调用 [`ClientHandle::stop`] 停止。
+pub struct ClientHandle {
+    shutdown_tx: watch::Sender<bool>,
+    joins: Vec<tokio::task::JoinHandle<()>>,
+    pub manager: Arc<outbound::OutboundManager>,
+    pub router: Arc<router::Router>,
+}
+
+impl ClientHandle {
+    /// 停止监听并关闭出站。已建立的连接在后台自然排空。
+    pub async fn stop(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        for job in self.joins.drain(..) {
+            let _ = job.await;
+        }
+        // manager 最后 drop：warpgen-wg 的栈 poll task / wire task 随 channel 关闭退出。
+    }
+
+    /// 运行时切换默认出站策略（不影响规则命中的连接）。
+    pub async fn set_default_policy(&self, policy: Policy) {
+        self.router.set_default(policy).await;
+    }
+
+    pub async fn default_policy(&self) -> Policy {
+        *self.router.default_policy().read().await
+    }
+}
+
+/// 解析监听地址。
+pub fn parse_bind(s: &str) -> Result<SocketAddr> {
+    s.parse().with_context(|| format!("invalid bind address `{s}`"))
+}
+
+/// 启动客户端：DNS → 路由 → 出站 → 入站。
+pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
+    let dns = Arc::new(dns::DnsResolver::new(&config.dns_servers));
+
+    let router = Arc::new(router::Router::new(
+        &config.rules,
+        config.base_dir.as_deref().map(PathBuf::from).as_deref(),
+        config
+            .outbound
+            .as_deref()
+            .and_then(Policy::parse)
+            .unwrap_or(if config.warp.is_some() { Policy::Warp } else { Policy::Direct }),
+    )?);
+
+    let manager = match &config.warp {
+        Some(v) => {
+            let wg_cfg = warpgen_wg::WgConfig::from_singbox(v).context("parse warp config")?;
+            Arc::new(outbound::OutboundManager::new(wg_cfg, dns.clone()).await?)
+        }
+        None => Arc::new(outbound::OutboundManager::new_direct_only()),
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut joins = Vec::new();
+    let ctx = inbound::Ctx {
+        manager: manager.clone(),
+        router: router.clone(),
+        dns: dns.clone(),
+        sniff: config.sniff,
+    };
+
+    if let Some(bind) = &config.mixed_bind {
+        let bind = parse_bind(bind)?;
+        let ctx = ctx.clone();
+        let shutdown = shutdown_rx.clone();
+        joins.push(tokio::spawn(async move {
+            if let Err(e) = inbound::run_mixed(bind, ctx, shutdown).await {
+                tracing::error!("mixed inbound: {e:#}");
+            }
+        }));
+        tracing::info!("mixed inbound listening on {bind}");
+    }
+
+    if let Some(bind) = &config.tproxy_bind {
+        let bind = parse_bind(bind)?;
+        let ctx = ctx.clone();
+        let shutdown = shutdown_rx.clone();
+        joins.push(tokio::spawn(async move {
+            if let Err(e) = inbound::run_tproxy(bind, ctx, shutdown).await {
+                tracing::error!("tproxy inbound: {e:#}");
+            }
+        }));
+        tracing::info!("tproxy inbound listening on {bind}");
+    }
+
+    if let Some(bind) = &config.dns_hijack_bind {
+        let bind = parse_bind(bind)?;
+        let dns2 = dns.clone();
+        let shutdown = shutdown_rx.clone();
+        joins.push(tokio::spawn(async move {
+            if let Err(e) = dns::run_hijack_udp(bind, dns2, shutdown).await {
+                tracing::error!("dns hijack: {e:#}");
+            }
+        }));
+        tracing::info!("dns hijack listening on {bind}");
+    }
+
+    if joins.is_empty() {
+        anyhow::bail!("no inbound configured (set mixed_bind / tproxy_bind / dns_hijack_bind)");
+    }
+
+    Ok(ClientHandle {
+        shutdown_tx,
+        joins,
+        manager,
+        router,
+    })
+}

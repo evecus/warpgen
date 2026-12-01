@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>warpgen 面板</title>
+  <style>
+    :root {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #1f2328;
+      background: #f6f8fa;
+    }
+    body { margin: 0; padding: 24px; }
+    h1 { font-size: 20px; margin: 0 0 16px; }
+    h2 { font-size: 16px; margin: 0 0 12px; }
+    .card {
+      background: #fff;
+      border: 1px solid #d0d7de;
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+      max-width: 960px;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    label { display: block; font-size: 13px; margin-bottom: 4px; }
+    input, textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font: inherit;
+      margin-bottom: 10px;
+    }
+    textarea { min-height: 72px; resize: vertical; }
+    button {
+      padding: 7px 14px;
+      border: 1px solid #0969da;
+      border-radius: 6px;
+      background: #0969da;
+      color: #fff;
+      cursor: pointer;
+      font: inherit;
+      margin-right: 8px;
+    }
+    button.secondary { background: #fff; color: #24292f; border-color: #d0d7de; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #d8dee4; }
+    th { color: #57606a; font-weight: 600; }
+    pre {
+      background: #f6f8fa;
+      border: 1px solid #d8dee4;
+      border-radius: 6px;
+      padding: 10px;
+      max-height: 260px;
+      overflow: auto;
+      font-size: 12px;
+    }
+    .muted { color: #57606a; font-size: 13px; }
+    .error { color: #cf222e; }
+    .ok { color: #1a7f37; }
+    #loginCard { max-width: 380px; }
+  </style>
+</head>
+<body>
+  <h1>warpgen 面板</h1>
+
+  <div class="card" id="loginCard">
+    <h2>登录</h2>
+    <form id="loginForm">
+      <label>用户名</label>
+      <input id="username" autocomplete="username" value="admin">
+      <label>密码</label>
+      <input id="password" type="password" autocomplete="current-password">
+      <button type="submit">登录</button>
+    </form>
+    <div id="loginMsg" class="muted"></div>
+  </div>
+
+  <div id="app" style="display:none">
+    <div class="grid">
+      <div class="card">
+        <h2>生成配置</h2>
+        <label>名称（可选）</label>
+        <input id="configName" placeholder="warp-YYYYMMDD-HHMMSS">
+        <button id="genBtn">生成 WARP 配置</button>
+        <button id="scanBtn" class="secondary">扫描端点</button>
+        <div id="actionMsg" class="muted"></div>
+      </div>
+
+      <div class="card">
+        <h2>设置</h2>
+        <label>注册代理（可选，例如 http://127.0.0.1:7890）</label>
+        <input id="proxy">
+        <label>API 主机（每行一个）</label>
+        <textarea id="apiHosts"></textarea>
+        <label>扫描端口（逗号分隔）</label>
+        <input id="scanPorts">
+        <label>并发数</label>
+        <input id="concurrency" type="number" min="1" max="512">
+        <label>TLS 分片（预留开关，当前版本需前置代理）</label>
+        <input id="tlsFragment" type="checkbox">
+        <div style="margin-top:8px">
+          <button id="saveSettingsBtn">保存设置</button>
+          <button id="logoutBtn" class="secondary">退出</button>
+        </div>
+        <div id="settingsMsg" class="muted"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>已生成配置</h2>
+      <table>
+        <thead><tr><th>ID</th><th>名称</th><th>Endpoint</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="configRows"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>可用端点</h2>
+      <table>
+        <thead><tr><th>主机</th><th>端口</th><th>RTT</th><th>最后发现</th></tr></thead>
+        <tbody id="endpointRows"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>隧道</h2>
+      <div id="tunnelStatus" class="muted">未运行</div>
+      <label>使用配置</label>
+      <select id="tunnelConfig" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px"></select>
+      <div class="grid">
+        <div>
+          <label>mixed 监听（HTTP+SOCKS）</label>
+          <input id="tunnelMixed" placeholder="127.0.0.1:2080">
+        </div>
+        <div>
+          <label>tproxy 监听（Linux，可选）</label>
+          <input id="tunnelTproxy" placeholder="留空则不启用">
+        </div>
+        <div>
+          <label>默认出站</label>
+          <select id="tunnelOutbound" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
+            <option value="warp">warp（WARP 隧道）</option>
+            <option value="direct">direct（直连）</option>
+            <option value="block">block（拒绝）</option>
+          </select>
+        </div>
+        <div>
+          <label>DNS 上游（逗号分隔，可选）</label>
+          <input id="tunnelDns" placeholder="1.1.1.1,8.8.8.8">
+        </div>
+        <div>
+          <label>DNS 劫持监听（UDP，可选）</label>
+          <input id="tunnelDnsHijack" placeholder="留空则不启用，如 127.0.0.1:5353">
+        </div>
+        <div>
+          <label>协议嗅探</label>
+          <select id="tunnelSniff" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
+            <option value="true">开启（TLS / HTTP / QUIC SNI）</option>
+            <option value="false">关闭</option>
+          </select>
+        </div>
+      </div>
+      <label>分流规则（每行一条：DOMAIN-SUFFIX,cn,direct / IP-CIDR,10.0.0.0/8,direct / MATCH,warp / RULE-SET,/path/rules.frs,direct）</label>
+      <textarea id="tunnelRules" style="min-height:96px;font-family:monospace"></textarea>
+      <div style="margin-top:8px">
+        <button id="tunnelStartBtn">启动隧道</button>
+        <button id="tunnelStopBtn" class="secondary">停止隧道</button>
+        <button id="tunnelRefreshBtn" class="secondary">刷新状态</button>
+        <button id="tunnelWarpBtn" class="secondary">切到 warp</button>
+        <button id="tunnelDirectBtn" class="secondary">切到 direct</button>
+      </div>
+      <div id="tunnelMsg" class="muted"></div>
+    </div>
+
+    <div class="card">
+      <h2>任务事件</h2>
+      <pre id="events">等待 SSE 连接...</pre>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let eventSource = null;
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+        ...options,
+      });
+      if (response.status === 401) {
+        $('app').style.display = 'none';
+        $('loginCard').style.display = 'block';
+        throw new Error('unauthorized');
+      }
+      if (!response.ok) throw new Error((await response.text()) || response.statusText);
+      const text = await response.text();
+      return text ? JSON.parse(text) : null;
+    }
+
+    async function loadConfigs() {
+      const items = await api('/api/configs');
+      $('configRows').innerHTML = items.map((x) => `
+        <tr>
+          <td>${x.id}</td>
+          <td>${escapeHtml(x.name)}</td>
+          <td>${escapeHtml(x.endpoint)}</td>
+          <td>${escapeHtml(x.created_at)}</td>
+          <td><a href="/api/configs/${x.id}/download">下载</a> ·
+              <a href="#" onclick="deleteConfig(${x.id}); return false;">删除</a></td>
+        </tr>`).join('') || '<tr><td colspan="5" class="muted">暂无配置</td></tr>';
+      $('tunnelConfig').innerHTML = items.map((x) =>
+        `<option value="${x.id}">#${x.id} ${escapeHtml(x.name)}（${escapeHtml(x.endpoint)}）</option>`
+      ).join('') || '<option value="">（暂无配置，请先生成）</option>';
+    }
+
+    async function loadEndpoints() {
+      const items = await api('/api/endpoints');
+      $('endpointRows').innerHTML = items.map((x) => `
+        <tr><td>${escapeHtml(x.host)}</td><td>${x.port}</td><td>${x.rtt_ms} ms</td><td>${escapeHtml(x.last_seen)}</td></tr>
+      `).join('') || '<tr><td colspan="4" class="muted">暂无扫描结果</td></tr>';
+    }
+
+    async function loadSettings() {
+      const s = await api('/api/settings');
+      $('proxy').value = s.proxy || '';
+      $('apiHosts').value = (s.api_hosts || []).join('\n');
+      $('scanPorts').value = (s.scan_ports || []).join(',');
+      $('concurrency').value = s.scan_concurrency || 64;
+      $('tlsFragment').checked = !!s.tls_fragment;
+      $('tunnelMixed').value = s.tunnel_mixed_bind || '127.0.0.1:2080';
+      $('tunnelTproxy').value = s.tunnel_tproxy_bind || '';
+      $('tunnelOutbound').value = s.tunnel_outbound || 'warp';
+      $('tunnelRules').value = (s.tunnel_rules || []).join('\n');
+      $('tunnelDns').value = (s.tunnel_dns_servers || []).join(',');
+      $('tunnelDnsHijack').value = s.tunnel_dns_hijack_bind || '';
+      $('tunnelSniff').value = s.tunnel_sniff === false ? 'false' : 'true';
+    }
+
+    async function loadTunnelStatus() {
+      const s = await api('/api/tunnel/status');
+      if (s.running) {
+        $('tunnelStatus').textContent = `运行中 · 配置 ${s.config_name || '?'} · 启动于 ${s.started_at || '?'} · 默认出站 ${s.policy}`;
+        $('tunnelStatus').className = 'ok';
+        $('tunnelStartBtn').disabled = true;
+        $('tunnelStopBtn').disabled = false;
+      } else {
+        $('tunnelStatus').textContent = '未运行（默认出站 ' + (s.policy || 'warp') + '）';
+        $('tunnelStatus').className = 'muted';
+        $('tunnelStartBtn').disabled = false;
+        $('tunnelStopBtn').disabled = true;
+      }
+    }
+
+    function tunnelConfigId() {
+      const first = document.querySelector('#tunnelConfig option');
+      return first ? Number(first.value) : null;
+    }
+
+    async function startTunnel() {
+      const configId = tunnelConfigId();
+      if (!configId) {
+        $('tunnelMsg').textContent = '请先生成并保存一条 WARP 配置';
+        $('tunnelMsg').className = 'error';
+        return;
+      }
+      $('tunnelMsg').textContent = '启动中...';
+      $('tunnelMsg').className = 'muted';
+      try {
+        // 启动参数统一来自面板表单，先落库再启动，保证「网页即唯一配置面」。
+        await saveSettings();
+        await api('/api/tunnel/start', {
+          method: 'POST',
+          body: JSON.stringify({ config_id: configId }),
+        });
+        $('tunnelMsg').textContent = '已启动';
+        $('tunnelMsg').className = 'ok';
+        await loadTunnelStatus();
+      } catch (err) {
+        $('tunnelMsg').textContent = '启动失败：' + err.message;
+        $('tunnelMsg').className = 'error';
+      }
+    }
+
+    async function stopTunnel() {
+      try {
+        await api('/api/tunnel/stop', { method: 'POST' });
+        $('tunnelMsg').textContent = '已停止';
+        $('tunnelMsg').className = 'ok';
+      } catch (err) {
+        $('tunnelMsg').textContent = '停止失败：' + err.message;
+        $('tunnelMsg').className = 'error';
+      }
+      await loadTunnelStatus();
+    }
+
+    async function switchPolicy(policy) {
+      try {
+        const r = await api('/api/tunnel/policy', {
+          method: 'POST',
+          body: JSON.stringify({ policy }),
+        });
+        $('tunnelMsg').textContent = r.note ? '已保存偏好（隧道未运行）' : '已切换到 ' + policy;
+        $('tunnelMsg').className = 'ok';
+        $('tunnelOutbound').value = policy;
+      } catch (err) {
+        $('tunnelMsg').textContent = '切换失败：' + err.message;
+        $('tunnelMsg').className = 'error';
+      }
+      await loadTunnelStatus();
+    }
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    async function deleteConfig(id) {
+      if (!confirm('删除这条配置？')) return;
+      await api(`/api/configs/${id}`, { method: 'DELETE' });
+      await loadConfigs();
+    }
+
+    function startEvents() {
+      if (eventSource) eventSource.close();
+      eventSource = new EventSource('/api/events');
+      eventSource.addEventListener('job', (e) => {
+        const data = JSON.parse(e.data);
+        const line = `[${new Date().toLocaleTimeString()}] ${data.event} ${data.job_id} ${JSON.stringify(data.data)}\n`;
+        $('events').textContent += line;
+        $('events').scrollTop = $('events').scrollHeight;
+      });
+    }
+
+    $('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      $('loginMsg').textContent = '登录中...';
+      try {
+        await api('/api/login', {
+          method: 'POST',
+          body: JSON.stringify({ username: $('username').value, password: $('password').value }),
+        });
+        $('loginCard').style.display = 'none';
+        $('app').style.display = 'block';
+        $('loginMsg').textContent = '';
+        await Promise.all([loadSettings(), loadConfigs(), loadEndpoints(), loadTunnelStatus()]);
+        startEvents();
+      } catch (err) {
+        $('loginMsg').textContent = '登录失败：' + err.message;
+        $('loginMsg').className = 'error';
+      }
+    });
+
+    $('genBtn').addEventListener('click', async () => {
+      $('genBtn').disabled = true;
+      $('actionMsg').textContent = '正在生成，请看任务事件...';
+      $('actionMsg').className = 'muted';
+      try {
+        await api('/api/generate', {
+          method: 'POST',
+          body: JSON.stringify({ name: $('configName').value || null }),
+        });
+      } catch (err) {
+        $('actionMsg').textContent = '失败：' + err.message;
+        $('actionMsg').className = 'error';
+      } finally {
+        $('genBtn').disabled = false;
+      }
+    });
+
+    $('scanBtn').addEventListener('click', async () => {
+      $('scanBtn').disabled = true;
+      $('actionMsg').textContent = '正在扫描端点，请看任务事件...';
+      $('actionMsg').className = 'muted';
+      try {
+        await api('/api/scan', { method: 'POST' });
+      } catch (err) {
+        $('actionMsg').textContent = '失败：' + err.message;
+        $('actionMsg').className = 'error';
+      } finally {
+        $('scanBtn').disabled = false;
+      }
+    });
+
+    function collectSettings() {
+      return {
+        proxy: $('proxy').value || null,
+        api_hosts: $('apiHosts').value.split('\n').map((x) => x.trim()).filter(Boolean),
+        scan_ports: $('scanPorts').value.split(',').map((x) => Number(x.trim())).filter(Boolean),
+        scan_concurrency: Number($('concurrency').value) || 64,
+        tls_fragment: $('tlsFragment').checked,
+        tunnel_mixed_bind: $('tunnelMixed').value || '127.0.0.1:2080',
+        tunnel_tproxy_bind: $('tunnelTproxy').value || '',
+        tunnel_outbound: $('tunnelOutbound').value || 'warp',
+        tunnel_rules: $('tunnelRules').value.split('\n').map((x) => x.trim()).filter(Boolean),
+        tunnel_dns_servers: $('tunnelDns').value.split(',').map((x) => x.trim()).filter(Boolean),
+        tunnel_dns_hijack_bind: $('tunnelDnsHijack').value || '',
+        tunnel_sniff: $('tunnelSniff').value !== 'false',
+      };
+    }
+
+    async function saveSettings() {
+      await api('/api/settings', { method: 'PUT', body: JSON.stringify(collectSettings()) });
+    }
+
+    $('saveSettingsBtn').addEventListener('click', async () => {
+      try {
+        await saveSettings();
+        $('settingsMsg').textContent = '已保存';
+        $('settingsMsg').className = 'ok';
+      } catch (err) {
+        $('settingsMsg').textContent = '保存失败：' + err.message;
+        $('settingsMsg').className = 'error';
+      }
+    });
+
+    $('logoutBtn').addEventListener('click', async () => {
+      await api('/api/logout', { method: 'POST' });
+      $('app').style.display = 'none';
+      $('loginCard').style.display = 'block';
+      if (eventSource) eventSource.close();
+    });
+
+    $('tunnelStartBtn').addEventListener('click', startTunnel);
+    $('tunnelStopBtn').addEventListener('click', stopTunnel);
+    $('tunnelRefreshBtn').addEventListener('click', loadTunnelStatus);
+    $('tunnelWarpBtn').addEventListener('click', () => switchPolicy('warp'));
+    $('tunnelDirectBtn').addEventListener('click', () => switchPolicy('direct'));
+
+    window.deleteConfig = deleteConfig;
+  </script>
+</body>
+</html>
