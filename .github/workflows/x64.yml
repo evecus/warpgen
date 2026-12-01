@@ -16,15 +16,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
 
-      - name: Build web client
-        run: |
-          cd frontend
-          npm ci --no-audit --no-fund
-          npm run build
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
