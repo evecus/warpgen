@@ -253,6 +253,11 @@ async fn connect_session(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !conn.is_established() {
         if tokio::time::Instant::now() > deadline || conn.is_closed() {
+            tracing::warn!(
+                "masque: quic handshake not established (closed={}, timed_out={})",
+                conn.is_closed(),
+                tokio::time::Instant::now() > deadline
+            );
             bail!("masque: quic handshake failed or timed out");
         }
         let timeout = conn.timeout().unwrap_or(Duration::from_millis(100));
@@ -338,6 +343,11 @@ async fn connect_session(
         }
     }
     if !established {
+        tracing::warn!(
+            "masque: no 2xx CONNECT response within window (closed={}, peer_cert={})",
+            conn.is_closed(),
+            conn.peer_cert().is_some()
+        );
         bail!("masque: timed out waiting for CONNECT response");
     }
 

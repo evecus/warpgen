@@ -536,8 +536,8 @@ async fn generate(State(state): State<AppState>, Json(body): Json<GenerateReques
                 broadcast_event(&tx, &task_job_id, "done", serde_json::json!({"ok": true}));
             }
             Err(e) => {
-                let _ = fail_job(&pool, &task_job_id, &e.to_string()).await;
-                broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": e.to_string()}));
+                let _ = fail_job(&pool, &task_job_id, &format!("{e:#}")).await;
+                broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": format!("{e:#}")}));
             }
         }
     });
@@ -693,7 +693,7 @@ async fn scan_endpoints(State(state): State<AppState>) -> Response {
     let (identity, warp_json) = match latest_scan_target(&state.pool, &state.data_key).await {
         Ok(v) => v,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("{e:#}")}))).into_response();
         }
     };
     let job_id = random_hex(16);
@@ -720,8 +720,8 @@ async fn scan_endpoints(State(state): State<AppState>) -> Response {
     let (tx, mut rx) = mpsc::channel(2048);
     let handle = tokio::spawn(async move {
         if let Err(e) = run_search(identity, options, Some(verifier), tx).await {
-            let _ = fail_job(&pool_task, &job_id_task, &e.to_string()).await;
-            broadcast_event(&event_tx_task, &job_id_task, "error", serde_json::json!({"error": e.to_string()}));
+            let _ = fail_job(&pool_task, &job_id_task, &format!("{e:#}")).await;
+            broadcast_event(&event_tx_task, &job_id_task, "error", serde_json::json!({"error": format!("{e:#}")}));
         } else {
             let _ = finish_job(&pool_task, &job_id_task, "scan complete").await;
         }
@@ -969,10 +969,10 @@ async fn start_tunnel_core(
             // 记录「上次运行的隧道」，供进程重启后自动恢复。
             save_tunnel_last(&state.pool, config_id, server.as_deref())
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
             Ok(())
         }
-        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+        Err(e) => Err((StatusCode::BAD_REQUEST, format!("{e:#}"))),
     }
 }
 
