@@ -10,9 +10,12 @@
 crates/warpgen-core/    注册、密钥、sing-box JSON 输出
 crates/warpgen-scan/    真实 WireGuard 握手端点探测
 crates/warpgen-bin/      axum Web 服务、鉴权、SQLite、SSE；编译产物 warpgen
-crates/warpgen-wg/      独立 WireGuard 出站（boringtun + smoltcp 用户态栈，
-                        WARP reserved/client_id 写入包头）
-crates/warpgen-client/  客户端运行时：mixed / tproxy 入站、warp / direct 出站、
+crates/warpgen-netstack/ 隧道内用户态 TCP/IP 栈（smoltcp），WG / MASQUE 共用
+crates/warpgen-wg/      WireGuard 出站（boringtun，WARP reserved/client_id 写入包头）
+crates/warpgen-masque/  MASQUE（CONNECT-IP）出站（quiche + tokio，Cloudflare
+                        私有 `cf-connect-ip`，TLS 客户端证书 + 对端公钥 pin）
+crates/warpgen-client/  客户端运行时：mixed / tproxy 入站、warp / direct 出站
+                        （tunnel_protocol: wireguard / masque）、
                         路由（含 frsp 规则集）、DNS、协议嗅探（TLS/HTTP/QUIC SNI）
 migrations/             SQLite 表结构
 deploy/                 Caddyfile 与 docker-compose
@@ -23,7 +26,8 @@ deploy/                 Caddyfile 与 docker-compose
 面板「隧道」区域基于已生成的配置一键启停，所有参数（mixed/tproxy 监听、默认出站、分流规则、DNS 上游、DNS 劫持、协议嗅探）都在网页表单里配置并存入数据库，启动时统一从库读取，**不依赖任何外部配置文件**。
 
 - **入站**：mixed（HTTP CONNECT + SOCKS4/4a/5 + SOCKS5 UDP ASSOCIATE）；Linux tproxy（TCP `SO_ORIGINAL_DST`，UDP `IP_RECVORIGDSTADDR` + raw socket 伪造回源，需 `CAP_NET_ADMIN`/`CAP_NET_RAW` 并配合 iptables TPROXY 规则）
-- **出站**：warp（warpgen-wg 隧道，协议参数对齐 wireguard-go：MTU 1420 / keepalive 25s）与 direct 直连；默认出站在面板里选择
+- **出站**：warp（隧道底层协议在面板选择：wireguard = warpgen-wg，MTU 1420 / keepalive 25s；masque = warpgen-masque，CONNECT-IP over QUIC/443，MTU 1280）与 direct 直连；默认出站在面板里选择
+- **MASQUE 协议要点**（对齐官方客户端逆向结果，参考 usque）：HTTP/3 Extended CONNECT 伪头 `:protocol: cf-connect-ip`（Cloudflare 私有，非 RFC 9484）；客户端认证 = enroll 换出的 ECDSA P-256 私钥签发的 24h 自签证书；服务端按注册返回的 SPKI 逐字节 pin；datagram 载荷 = `varint(flow_id)` + `varint(0)` + 裸 IP 包
 - **自启动恢复**：隧道启动参数随启动写库（`settings.tunnel_last_config_id` / `tunnel_last_server`），手动停止时清除；进程重启（含 systemd/docker 自启动）后自动按上次配置拉起隧道，失败只记日志不阻塞面板
 - **路由**：`DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `IP-CIDR6` / `RULE-SET,<file>,<policy>` / `MATCH`；规则集用 [frsp](https://crates.io/crates/frsp)（与 ant 二进制规则集同源，FST 索引 `.frs`，也支持文本 / mihomo YAML / sing-box JSON 自动探测）
 - **嗅探**：TLS ClientHello SNI、HTTP Host、QUIC Initial SNI（IP 直连目标参与分流）
@@ -37,19 +41,19 @@ POST /api/tunnel/stop                              # 同时清除自启动恢复
 GET  /api/tunnel/status
 ```
 
-生成结果示例（保存在数据库，可在网页查看/下载）：
+**每次生成同时产出两份配置**（WireGuard 与 MASQUE 来自两台设备——Cloudflare 一台设备 enroll 后 tunnel_type 会切换，二者不能在同一设备并存），在网页分别查看/下载（`/api/configs/:id/download?type=wg` / `?type=masque`）。MASQUE 示例：
 
 ```json
 {
-  "type": "wireguard",
+  "type": "masque",
   "tag": "warp",
-  "server": "162.159.192.9",
-  "server_port": 4500,
-  "local_address": ["100.96.x.x/32", "2606:4700:.../128"],
-  "private_key": "...",
-  "peer_public_key": "...",
-  "reserved": [12, 34, 56],
-  "mtu": 1280
+  "server": "162.159.198.1",
+  "server_port": 443,
+  "private_key": "<ECDSA P-256 PKCS8 DER base64>",
+  "peer_public_key": "<SPKI DER base64，TLS pin 用>",
+  "address": ["100.96.x.x/32", "2606:4700:.../128"],
+  "mtu": 1280,
+  "tls": { "enabled": true, "server_name": "client-masque.cloudflareclient.com" }
 }
 ```
 
@@ -99,9 +103,9 @@ cargo build --release           # default-members = warpgen-bin，只产出一�
 ```text
 POST /api/login
 POST /api/logout
-POST /api/generate              -> { "job_id": "..." }
+POST /api/generate              -> { "job_id": "..." }   # 同时产出 wg + masque 两份配置
 GET  /api/configs
-GET  /api/configs/:id/download
+GET  /api/configs/:id/download  ?type=wg|masque
 DELETE /api/configs/:id
 POST /api/scan                  -> { "job_id": "..." }
 GET  /api/endpoints
@@ -137,6 +141,8 @@ GET  /api/events                SSE
 
 - TLS ClientHello 分片尚未实现；面板里有开关，但当前版本需要靠前置代理完成。
 - 标准 wg-quick 不支持 `reserved`，所以只输出 sing-box JSON。
+- MASQUE 数据面为 Cloudflare 私有实现（`cf-connect-ip`），无标准兜底；官方若调整行为需跟进。
+- MASQUE 扫描未实现（端点扫描仅 WireGuard 握手）；MASQUE 始终连默认端点 162.159.198.1:443。
 - Cloudflare 可能改动注册 API 或限制频率，代码已处理 `429`，但不保证长期可用。
 - 这属于非官方客户端用法，请自行评估 Cloudflare 服务条款与所在地法规风险。
 

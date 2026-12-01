@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! 应用 dial_tcp / dial_udp
-//!   └─ wg_stack（smoltcp 用户态栈，把会话封装成 IP 包）
+//!   └─ warpgen-netstack（smoltcp 用户态栈，把会话封装成 IP 包）
 //!        └─ wire task（boringtun Tunn 封装成 WG 包，包头写入 Cloudflare
 //!            的 3 字节 reserved / client_id）
 //!             └─ endpoint UDP socket
@@ -15,17 +15,14 @@
 //!
 //! 协议参数对齐 wireguard-go：MTU 1420、持久保活 25s、boringtun 定时器 250ms tick。
 
-mod wg_stack;
-
 use anyhow::{bail, Context, Result};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use smoltcp::wire::{IpAddress, IpCidr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use warpgen_netstack::{IpStack, StackHandle, StackNudger};
 
-pub use wg_stack::{StackHandle, WgTcpStream, WgUdpSession};
-use wg_stack::StackNudger;
+pub use warpgen_netstack::{IpTcpStream, IpUdpSession};
 
 /// 默认隧道 MTU（wireguard-go 同款）。
 pub const DEFAULT_MTU: u32 = 1420;
@@ -130,24 +127,8 @@ impl WgOutbound {
         let peer_public = decode_key("peer-public-key", &cfg.peer_public_key)?;
         let reserved = cfg.reserved_bytes();
 
-        // 本机隧道地址 → smoltcp CIDR + 源地址族记录。
-        let mut cidrs: Vec<IpCidr> = Vec::new();
-        let mut local_v4 = None;
-        let mut local_v6 = None;
-        for s in &cfg.local_address {
-            let net: ipnet::IpNet = s
-                .trim()
-                .parse()
-                .with_context(|| format!("wireguard: local-address `{s}`"))?;
-            cidrs.push(IpCidr::new(IpAddress::from(net.addr()), net.prefix_len()));
-            match net.addr() {
-                IpAddr::V4(ip) => local_v4.get_or_insert(IpAddr::V4(ip)),
-                IpAddr::V6(ip) => local_v6.get_or_insert(IpAddr::V6(ip)),
-            };
-        }
-        if local_v4.is_none() && local_v6.is_none() {
-            bail!("wireguard: local-address is empty");
-        }
+        let (cidrs, local_v4, local_v6) =
+            warpgen_netstack::local_cidrs(&cfg.local_address, "wireguard")?;
 
         let mtu = cfg.mtu.unwrap_or(DEFAULT_MTU);
         let keepalive = cfg.persistent_keepalive.unwrap_or(DEFAULT_KEEPALIVE);
@@ -177,7 +158,7 @@ impl WgOutbound {
             IpAddr::V6(v) => Ipv6Addr::from(u128::from(v).wrapping_add(1)),
             _ => unreachable!(),
         });
-        let (stack, tx_rx, rx_tx) = wg_stack::WgStack::spawn(mtu, &cidrs, v4_gw, v6_gw);
+        let (stack, tx_rx, rx_tx) = IpStack::spawn(mtu, &cidrs, v4_gw, v6_gw);
 
         let tunn = boringtun::noise::Tunn::new(
             boringtun::x25519::StaticSecret::from(private),
@@ -201,14 +182,14 @@ impl WgOutbound {
     }
 
     /// 隧道内 dial 一条 TCP 连接。
-    pub async fn dial_tcp(&self, addr: SocketAddr) -> std::io::Result<WgTcpStream> {
-        let local_ip = pick_local_ip(self.local_v4, self.local_v6, addr.ip())?;
+    pub async fn dial_tcp(&self, addr: SocketAddr) -> std::io::Result<IpTcpStream> {
+        let local_ip = warpgen_netstack::pick_local_ip(self.local_v4, self.local_v6, addr.ip())?;
         self.stack.connect_tcp(SocketAddr::new(local_ip, 0), addr).await
     }
 
     /// 隧道内绑定一个 UDP 会话。
-    pub async fn dial_udp(&self) -> std::io::Result<WgUdpSession> {
-        let local_ip = pick_local_ip(self.local_v4, self.local_v6, preferred_family(self.local_v4, self.local_v6))?;
+    pub async fn dial_udp(&self) -> std::io::Result<IpUdpSession> {
+        let local_ip = warpgen_netstack::pick_local_ip(self.local_v4, self.local_v6, preferred_family(self.local_v4, self.local_v6))?;
         self.stack.bind_udp(SocketAddr::new(local_ip, 0)).await
     }
 }
@@ -382,25 +363,7 @@ async fn encapsulate_send(
 
 // ── 地址辅助 ─────────────────────────────────────────────────────────────────
 
-/// 从目标地址族选本地源地址；无对应族地址时 fail-fast。
-pub fn pick_local_ip(
-    local_v4: Option<IpAddr>,
-    local_v6: Option<IpAddr>,
-    dst: IpAddr,
-) -> std::io::Result<IpAddr> {
-    match (dst, local_v4, local_v6) {
-        (IpAddr::V4(_), Some(v4), _) => Ok(v4),
-        (IpAddr::V6(_), _, Some(v6)) => Ok(v6),
-        (IpAddr::V4(_), None, _) => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "wireguard: no local-address for IPv4",
-        )),
-        (IpAddr::V6(_), _, None) => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "wireguard: no local-address for IPv6",
-        )),
-    }
-}
+// pick_local_ip 已上移 warpgen-netstack（WG 与 MASQUE 共用）。
 
 #[cfg(test)]
 mod tests {

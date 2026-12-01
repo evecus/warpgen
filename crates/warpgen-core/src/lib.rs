@@ -16,7 +16,14 @@ pub const USER_AGENT: &str = "WARP for Android";
 pub const CLIENT_VERSION: &str = "a-6.35-4471";
 pub const API_VERSION: &str = "v0a4471";
 pub const DEFAULT_ENDPOINT: &str = "engage.cloudflareclient.com:2408";
+/// MASQUE 端点（HTTP/3 over UDP 443；API 下发的 `.1` 对 H3 可用，`.2` 是 HTTP/2 兜底）。
+pub const DEFAULT_MASQUE_ENDPOINT: &str = "162.159.198.1:443";
+/// MASQUE TLS SNI。
+pub const DEFAULT_MASQUE_SNI: &str = "client-masque.cloudflareclient.com";
 pub const DEFAULT_API_HOSTS: [&str; 2] = ["api.cloudflareclient.com", "api.devices.cloudflare.com"];
+
+pub mod masque;
+pub use masque::{MasqueIdentity, generate_ec_keypair, register_masque};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -32,6 +39,8 @@ pub enum CoreError {
     MissingField(&'static str),
     #[error("all API hosts failed: {0}")]
     AllHostsFailed(String),
+    #[error("invalid MASQUE peer key: {0}")]
+    BadPeerKey(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
@@ -173,7 +182,7 @@ struct RegisterRequest {
 }
 
 #[derive(Debug, Deserialize)]
-struct DeviceResponse {
+pub(crate) struct DeviceResponse {
     id: String,
     token: String,
     #[serde(default)]
@@ -182,50 +191,52 @@ struct DeviceResponse {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct Account {
+pub(crate) struct Account {
     #[serde(default)]
-    license: String,
+    pub(crate) license: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct Config {
+pub(crate) struct Config {
     #[serde(default)]
-    client_id: String,
-    interface: Interface,
-    peers: Vec<Peer>,
+    pub(crate) client_id: String,
+    pub(crate) interface: Interface,
+    pub(crate) peers: Vec<Peer>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Interface {
-    addresses: Addresses,
+pub(crate) struct Interface {
+    pub(crate) addresses: Addresses,
 }
 
 #[derive(Debug, Deserialize)]
-struct Addresses {
-    v4: String,
+pub(crate) struct Addresses {
+    pub(crate) v4: String,
     #[serde(default)]
-    v6: String,
+    pub(crate) v6: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct Peer {
-    public_key: String,
-    endpoint: EndpointInfo,
+pub(crate) struct Peer {
+    pub(crate) public_key: String,
+    #[allow(dead_code)]
+    pub(crate) endpoint: EndpointInfo,
 }
 
 #[allow(dead_code)]
 #[derive(Debug, Default, Deserialize)]
-struct EndpointInfo {
-    host: String,
+pub(crate) struct EndpointInfo {
+    #[allow(dead_code)]
+    pub(crate) host: String,
     #[serde(default)]
-    v4: String,
+    pub(crate) v4: String,
     #[serde(default)]
-    v6: String,
+    pub(crate) v6: String,
 }
 
 /// Error from a single /reg attempt. `may_have_registered` records whether the
 /// server might have created a device, which decides if trying another host is safe.
-struct AttemptError {
+pub(crate) struct AttemptError {
     message: String,
     may_have_registered: bool,
 }

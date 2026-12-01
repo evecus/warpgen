@@ -1,0 +1,599 @@
+//! warpgen-masque：Cloudflare WARP 的 MASQUE（CONNECT-IP）出站。
+//!
+//! 分层与 warpgen-wg 同构，只替换传输层：
+//!
+//! ```text
+//! 应用 dial_tcp / dial_udp
+//!   └─ warpgen-netstack（smoltcp 用户态栈，把会话封装成 IP 包）
+//!        └─ wire task（[varint(flow_id)][varint(context_id)] 前缀 + 裸 IP 包，
+//!            经 QUIC datagram 发往 CONNECT-IP 流）
+//!             └─ endpoint UDP socket（QUIC / HTTP-3）
+//! ```
+//!
+//! 协议要点（对齐官方客户端逆向结果，参考 usque / usque-rs）：
+//! - 伪头 `:protocol` 用 Cloudflare 私有的 `cf-connect-ip`（非 RFC 9484 的
+//!   `connect-ip`），服务端不通告 ExtendedConnect、不回路由，直接收发即通；
+//! - 客户端认证 = TLS 客户端证书：注册 enroll 换出的 ECDSA P-256 私钥，
+//!   每次连接动态签一张 24h 自签证书；
+//! - 服务端 pin：把响应证书的 SPKI 与注册返回的 peer 公钥比对；
+//! - datagram 载荷格式：`varint(request_stream_id / 4)` + `varint(0)` + IP 包。
+//!
+//! 本 crate 不含注册换密钥（warpgen-core）、入站路由 DNS（warpgen-client）。
+
+mod tls;
+
+use anyhow::{bail, Context, Result};
+use quiche::h3::NameValue as _;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use warpgen_netstack::{IpStack, IpTcpStream, IpUdpSession, StackHandle, StackNudger};
+
+pub use tls::TlsMaterial;
+pub use tls::prepare_tls_material;
+pub use tls::verify_endpoint_key;
+
+/// QUIC 收发包上限（usque-rs 同款；>1200 保证隧道内可再跑 QUIC）。
+const MAX_DATAGRAM_SIZE: usize = 1350;
+/// 默认隧道 MTU（sing-box / Throne masque outbound 同款）。
+pub const DEFAULT_MTU: u32 = 1280;
+/// 默认 SNI。
+pub const DEFAULT_SNI: &str = "client-masque.cloudflareclient.com";
+/// 默认 MASQUE 端点（HTTP/3 走 UDP）。
+pub const DEFAULT_ENDPOINT: &str = "162.159.198.1";
+/// 默认端口。
+pub const DEFAULT_PORT: u16 = 443;
+/// CONNECT 响应等待轮数上限（usque-rs 同款，每轮最多 100ms 超时）。
+const CONNECT_WAIT_ROUNDS: usize = 100;
+
+/// WARP MASQUE 身份参数（字段对齐 sing-box masque outbound）。
+#[derive(Debug, Clone)]
+pub struct MasqueConfig {
+    /// base64（PKCS8 DER）ECDSA P-256 私钥，注册 enroll 换出。
+    pub private_key: String,
+    /// base64（SPKI DER）对端公钥，用于 pin 服务端证书。
+    pub peer_public_key: String,
+    pub server: String,
+    pub server_port: u16,
+    /// 隧道内本机地址（CIDR），如 `100.96.0.2/32`。
+    pub local_address: Vec<String>,
+    pub sni: Option<String>,
+    pub mtu: Option<u32>,
+    /// 语义对齐 WG persistent keepalive：session task 的最小驱动间隔（秒）。
+    pub keepalive: Option<u16>,
+}
+
+impl MasqueConfig {
+    /// 从 sing-box masque outbound JSON 构建。
+    pub fn from_singbox(value: &serde_json::Value) -> Result<Self> {
+        let get_str = |k: &str| -> Result<String> {
+            value
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .with_context(|| format!("masque config missing `{k}`"))
+        };
+        let local_address = value
+            .get("address")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .with_context(|| "masque config missing `address`")?;
+        let sni = value
+            .get("tls")
+            .and_then(|t| t.get("server_name"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        Ok(Self {
+            private_key: get_str("private_key")?,
+            peer_public_key: get_str("peer_public_key")?,
+            server: get_str("server")?,
+            server_port: value
+                .get("server_port")
+                .and_then(|v| v.as_u64())
+                .context("masque config missing `server_port`")? as u16,
+            local_address,
+            sni,
+            mtu: value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32),
+            keepalive: None,
+        })
+    }
+}
+
+/// MASQUE 出站：一个实例 = 一条 CONNECT-IP 隧道。
+pub struct MasqueOutbound {
+    stack: StackHandle,
+    local_v4: Option<IpAddr>,
+    local_v6: Option<IpAddr>,
+}
+
+impl MasqueOutbound {
+    pub async fn new(cfg: &MasqueConfig) -> Result<Self> {
+        let (cidrs, local_v4, local_v6) =
+            warpgen_netstack::local_cidrs(&cfg.local_address, "masque")?;
+
+        let mtu = cfg.mtu.unwrap_or(DEFAULT_MTU);
+        let keepalive = Duration::from_secs(cfg.keepalive.unwrap_or(25) as u64);
+
+        let endpoint = resolve_endpoint(&cfg.server, cfg.server_port)
+            .await
+            .context("masque: resolve endpoint")?;
+
+        let bind: SocketAddr = if endpoint.is_ipv4() {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([0u16; 8], 0))
+        };
+        let udp = tokio::net::UdpSocket::bind(bind)
+            .await
+            .context("masque: bind endpoint udp socket")?;
+        udp.connect(endpoint).await.context("masque: connect endpoint")?;
+
+        // 隧道内协议栈；网关取值语义与 warpgen-wg 相同（Medium::Ip 仅查表用）。
+        let v4_gw = local_v4.map(|ip| match ip {
+            IpAddr::V4(v) => Ipv4Addr::from(u32::from(v).wrapping_add(1)),
+            _ => unreachable!(),
+        });
+        let v6_gw = local_v6.map(|ip| match ip {
+            IpAddr::V6(v) => Ipv6Addr::from(u128::from(v).wrapping_add(1)),
+            _ => unreachable!(),
+        });
+        let (stack, tx_rx, rx_tx) = IpStack::spawn(mtu, &cidrs, v4_gw, v6_gw);
+
+        // QUIC 握手 + CONNECT-IP 建链（阻塞式，完成后才有可用出站）。
+        let tls_material = tls::prepare_tls_material(&cfg.private_key, &cfg.peer_public_key)
+            .context("masque: prepare tls material")?;
+        let session = connect_session(&udp, endpoint, tls_material, cfg.sni.as_deref().unwrap_or(DEFAULT_SNI))
+            .await
+            .context("masque: establish connect-ip session")?;
+
+        tokio::spawn(wire_task(session, udp, endpoint, keepalive, tx_rx, rx_tx, stack.nudger()));
+
+        tracing::info!(
+            "masque outbound ready (mtu={mtu}, endpoint={endpoint}, sni={})",
+            cfg.sni.as_deref().unwrap_or(DEFAULT_SNI)
+        );
+        Ok(Self {
+            stack,
+            local_v4,
+            local_v6,
+        })
+    }
+
+    /// 隧道内 dial 一条 TCP 连接。
+    pub async fn dial_tcp(&self, addr: SocketAddr) -> std::io::Result<IpTcpStream> {
+        let local_ip = warpgen_netstack::pick_local_ip(self.local_v4, self.local_v6, addr.ip())?;
+        self.stack.connect_tcp(SocketAddr::new(local_ip, 0), addr).await
+    }
+
+    /// 隧道内绑定一个 UDP 会话。
+    pub async fn dial_udp(&self) -> std::io::Result<IpUdpSession> {
+        let local_ip = warpgen_netstack::pick_local_ip(
+            self.local_v4,
+            self.local_v6,
+            self.local_v4.or(self.local_v6).expect("local-address checked non-empty"),
+        )?;
+        self.stack.bind_udp(SocketAddr::new(local_ip, 0)).await
+    }
+}
+
+async fn resolve_endpoint(host: &str, port: u16) -> Result<SocketAddr> {
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let mut addrs = tokio::net::lookup_host((host, port)).await?;
+    addrs.next().context("no address for endpoint host")
+}
+
+// ── CONNECT-IP 会话建立 ──────────────────────────────────────────────────────
+
+/// 已建立的 CONNECT-IP 会话（QUIC 连接 + H3 连接）。
+pub struct MasqueSession {
+    conn: quiche::Connection,
+    h3: quiche::h3::Connection,
+    flow_id: u64,
+}
+
+/// 完成 QUIC 握手、pin 校验、CONNECT-IP 请求与 2xx 确认。
+async fn connect_session(
+    udp: &tokio::net::UdpSocket,
+    endpoint: SocketAddr,
+    tls_material: TlsMaterial,
+    sni: &str,
+) -> Result<MasqueSession> {
+    let local_addr = udp.local_addr()?;
+
+    let mut quic_config = quiche::Config::new(quiche::PROTOCOL_VERSION)
+        .context("masque: quiche config")?;
+    quic_config.verify_peer(false);
+    quic_config
+        .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+        .context("masque: set ALPN")?;
+    quic_config
+        .load_cert_chain_from_pem_file(
+            tls_material.cert_pem_file.path().to_str().context("cert path")?,
+        )
+        .context("masque: load cert")?;
+    quic_config
+        .load_priv_key_from_pem_file(
+            tls_material.key_pem_file.path().to_str().context("key path")?,
+        )
+        .context("masque: load key")?;
+    quic_config.set_max_idle_timeout(0);
+    quic_config.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
+    quic_config.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
+    quic_config.set_initial_max_data(10_000_000);
+    quic_config.set_initial_max_stream_data_bidi_local(1_000_000);
+    quic_config.set_initial_max_stream_data_bidi_remote(1_000_000);
+    quic_config.set_initial_max_stream_data_uni(1_000_000);
+    quic_config.set_initial_max_streams_bidi(100);
+    quic_config.set_initial_max_streams_uni(100);
+    quic_config.set_disable_active_migration(true);
+    quic_config.enable_dgram(true, 1000, 1000);
+
+    let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut scid);
+    let scid = quiche::ConnectionId::from_ref(&scid);
+
+    let mut conn = quiche::connect(Some(sni), &scid, local_addr, endpoint, &mut quic_config)
+        .context("masque: quiche connect")?;
+
+    let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
+    let mut buf = vec![0u8; 65535];
+
+    // ── 握手循环（usque-rs 同款 poll 模型）──────────────────────────────────
+    let (write, send_info) = conn.send(&mut out).context("masque: initial send")?;
+    udp.send_to(&out[..write], send_info.to).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !conn.is_established() {
+        if tokio::time::Instant::now() > deadline || conn.is_closed() {
+            bail!("masque: quic handshake failed or timed out");
+        }
+        let timeout = conn.timeout().unwrap_or(Duration::from_millis(100));
+        tokio::select! {
+            r = udp.recv(&mut buf) => {
+                let len = r.context("masque: udp recv during handshake")?;
+                let recv_info = quiche::RecvInfo { to: local_addr, from: endpoint };
+                let _ = conn.recv(&mut buf[..len], recv_info);
+            }
+            () = tokio::time::sleep(timeout) => conn.on_timeout(),
+        }
+        flush_conn(&mut conn, udp, &mut out).await?;
+    }
+
+    // 服务端证书 pin。
+    if let Some(peer_cert) = conn.peer_cert() {
+        if !tls::verify_endpoint_key(peer_cert, &tls_material.endpoint_pub_key_spki_der) {
+            bail!("masque: peer certificate does not match pinned endpoint key");
+        }
+    } else {
+        tracing::warn!("masque: no peer certificate received; skipping key pinning");
+    }
+
+    // ── CONNECT-IP ──────────────────────────────────────────────────────────
+    let mut h3_config = quiche::h3::Config::new().context("masque: h3 config")?;
+    h3_config.enable_extended_connect(true);
+    let mut h3 = quiche::h3::Connection::with_transport(&mut conn, &h3_config)
+        .context("masque: h3 connection")?;
+
+    let req = vec![
+        quiche::h3::Header::new(b":method", b"CONNECT"),
+        quiche::h3::Header::new(b":protocol", b"cf-connect-ip"),
+        quiche::h3::Header::new(b":scheme", b"https"),
+        quiche::h3::Header::new(b":authority", b"cloudflareaccess.com"),
+        quiche::h3::Header::new(b":path", b"/"),
+        quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+        quiche::h3::Header::new(b"user-agent", b""),
+    ];
+    let stream_id = h3.send_request(&mut conn, &req, false).context("masque: send CONNECT")?;
+    flush_conn(&mut conn, udp, &mut out).await?;
+
+    // 等 2xx 响应。
+    let mut established = false;
+    for _ in 0..CONNECT_WAIT_ROUNDS {
+        if tokio::time::Instant::now() > deadline || conn.is_closed() {
+            break;
+        }
+        let timeout = conn.timeout().unwrap_or(Duration::from_millis(100));
+        tokio::select! {
+            r = udp.recv(&mut buf) => {
+                let len = match r {
+                    Ok(n) => n,
+                    Err(e) => bail!("masque: udp recv during CONNECT: {e}"),
+                };
+                let recv_info = quiche::RecvInfo { to: local_addr, from: endpoint };
+                let _ = conn.recv(&mut buf[..len], recv_info);
+            }
+            () = tokio::time::sleep(timeout) => conn.on_timeout(),
+        }
+
+        loop {
+            match h3.poll(&mut conn) {
+                Ok((sid, quiche::h3::Event::Headers { list, .. })) if sid == stream_id => {
+                    for h in &list {
+                        if h.name() == b":status" {
+                            let status = std::str::from_utf8(h.value()).unwrap_or("?");
+                            if status.starts_with('2') {
+                                established = true;
+                            } else {
+                                bail!("masque: CONNECT rejected with status {status}");
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(quiche::h3::Error::Done) => break,
+                Err(e) => bail!("masque: h3 poll error: {e}"),
+            }
+        }
+        flush_conn(&mut conn, udp, &mut out).await?;
+        if established {
+            break;
+        }
+    }
+    if !established {
+        bail!("masque: timed out waiting for CONNECT response");
+    }
+
+    Ok(MasqueSession {
+        conn,
+        h3,
+        flow_id: stream_id / 4,
+    })
+}
+
+/// 把 quiche 输出队列全部冲到 socket。
+async fn flush_conn(
+    conn: &mut quiche::Connection,
+    udp: &tokio::net::UdpSocket,
+    out: &mut [u8],
+) -> Result<()> {
+    loop {
+        match conn.send(out) {
+            Ok((write, send_info)) => {
+                udp.send_to(&out[..write], send_info.to).await?;
+            }
+            Err(quiche::Error::Done) => break,
+            Err(e) => bail!("masque: quic send: {e}"),
+        }
+    }
+    Ok(())
+}
+
+// ── wire task：CONNECT-IP 数据面 IO ──────────────────────────────────────────
+
+/// 解析入站 datagram：`varint(flow_id)` + `varint(context_id)` + IP 包。
+/// flow_id 不匹配或 context_id 非 0 时忽略。
+fn parse_datagram(dgram: &[u8], expected_flow_id: u64) -> Option<&[u8]> {
+    let mut b = octets::Octets::with_slice(dgram);
+    let fid = b.get_varint().ok()?;
+    if fid != expected_flow_id {
+        return None;
+    }
+    let ctx = b.get_varint().ok()?;
+    if ctx != 0 {
+        return None;
+    }
+    let off = b.off();
+    if off >= dgram.len() {
+        return None;
+    }
+    Some(&dgram[off..])
+}
+
+/// 编码出站 datagram 前缀：`varint(flow_id)` + `varint(0)`。
+fn flow_prefix(flow_id: u64) -> Vec<u8> {
+    let mut tmp = [0u8; 8];
+    let off = {
+        let mut b = octets::OctetsMut::with_slice(&mut tmp);
+        b.put_varint(flow_id).expect("8 bytes is enough for a varint");
+        b.off()
+    };
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&tmp[..off]);
+    out.push(0x00);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wire_task(
+    mut session: MasqueSession,
+    udp: tokio::net::UdpSocket,
+    endpoint: SocketAddr,
+    keepalive: Duration,
+    mut tx_rx: mpsc::Receiver<Vec<u8>>,
+    rx_tx: mpsc::UnboundedSender<Vec<u8>>,
+    stack: StackNudger,
+) {
+    let local_addr = match udp.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!("masque: udp local_addr: {e}");
+            return;
+        }
+    };
+    let prefix = flow_prefix(session.flow_id);
+    let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
+    let mut buf = vec![0u8; 65535];
+
+    loop {
+        let timeout = session
+            .conn
+            .timeout()
+            .unwrap_or(keepalive)
+            .min(keepalive);
+
+        tokio::select! {
+            r = udp.recv(&mut buf) => match r {
+                Ok(n) if n > 0 => {
+                    let recv_info = quiche::RecvInfo { to: local_addr, from: endpoint };
+                    if let Err(e) = session.conn.recv(&mut buf[..n], recv_info) {
+                        tracing::debug!("masque: quic recv: {e}");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("masque: endpoint recv: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            pkt = tx_rx.recv() => {
+                let Some(pkt) = pkt else {
+                    // 栈已关闭（出站生命周期结束）。
+                    return;
+                };
+                let mut dgram = Vec::with_capacity(prefix.len() + pkt.len());
+                dgram.extend_from_slice(&prefix);
+                dgram.extend_from_slice(&pkt);
+                match session.conn.dgram_send_vec(dgram.clone()) {
+                    Ok(()) => {}
+                    Err(quiche::Error::Done) => {
+                        // 发送队列满：UDP 语义允许丢弃，丢最旧的腾位再试一次。
+                        let _ = session.conn.dgram_recv_vec();
+                        let _ = session.conn.dgram_send_vec(dgram.clone());
+                    }
+                    Err(e) => tracing::debug!("masque: dgram send: {e}"),
+                }
+                stack.nudge();
+            }
+            () = tokio::time::sleep(timeout) => session.conn.on_timeout(),
+        }
+
+        // 冲 socket 收包队列，避免陈旧 ACK 造成多余重传。
+        while let Ok(n) = udp.try_recv(&mut buf) {
+            if n > 0 {
+                let recv_info = quiche::RecvInfo { to: local_addr, from: endpoint };
+                let _ = session.conn.recv(&mut buf[..n], recv_info);
+            }
+        }
+
+        // H3 事件（capsule 等）：目前只需让它驱动内部状态。
+        loop {
+            match session.h3.poll(&mut session.conn) {
+                Ok(_) => {}
+                Err(quiche::h3::Error::Done) => break,
+                Err(e) => {
+                    tracing::debug!("masque: h3 poll: {e}");
+                    break;
+                }
+            }
+        }
+
+        // 收 datagram → 注入栈。
+        loop {
+            match session.conn.dgram_recv_vec() {
+                Ok(dgram) => {
+                    if let Some(ip_pkt) = parse_datagram(&dgram, session.flow_id) {
+                        if rx_tx.send(ip_pkt.to_vec()).is_err() {
+                            return;
+                        }
+                        stack.nudge();
+                    }
+                }
+                Err(quiche::Error::Done) => break,
+                Err(e) => {
+                    tracing::debug!("masque: dgram recv: {e}");
+                    break;
+                }
+            }
+        }
+
+        if let Err(e) = flush_conn(&mut session.conn, &udp, &mut out).await {
+            tracing::debug!("masque: flush: {e:#}");
+        }
+
+        if session.conn.is_closed() {
+            tracing::info!("masque: session closed by peer");
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_varint(val: u64) -> Vec<u8> {
+        let mut tmp = [0u8; 8];
+        let off = {
+            let mut b = octets::OctetsMut::with_slice(&mut tmp);
+            b.put_varint(val).unwrap();
+            b.off()
+        };
+        tmp[..off].to_vec()
+    }
+
+    fn make_datagram(flow_id: u64, context_id: u64, payload: &[u8]) -> Vec<u8> {
+        let mut dgram = encode_varint(flow_id);
+        dgram.extend(encode_varint(context_id));
+        dgram.extend_from_slice(payload);
+        dgram
+    }
+
+    #[test]
+    fn parse_datagram_valid() {
+        let payload = b"hello world";
+        let dgram = make_datagram(0, 0, payload);
+        assert_eq!(parse_datagram(&dgram, 0), Some(payload.as_ref()));
+    }
+
+    #[test]
+    fn parse_datagram_flow_id_mismatch() {
+        let dgram = make_datagram(1, 0, b"data");
+        assert_eq!(parse_datagram(&dgram, 0), None);
+    }
+
+    #[test]
+    fn parse_datagram_nonzero_context() {
+        let dgram = make_datagram(0, 1, b"data");
+        assert_eq!(parse_datagram(&dgram, 0), None);
+    }
+
+    #[test]
+    fn parse_datagram_large_flow_id() {
+        let flow_id = 16384u64;
+        let payload = vec![0xABu8; 1300];
+        let dgram = make_datagram(flow_id, 0, &payload);
+        assert_eq!(parse_datagram(&dgram, flow_id), Some(payload.as_ref()));
+    }
+
+    #[test]
+    fn parse_datagram_truncated() {
+        assert_eq!(parse_datagram(&[0xFF], 0), None);
+    }
+
+    #[test]
+    fn flow_prefix_roundtrip() {
+        let prefix = flow_prefix(16384);
+        let mut dgram = prefix.clone();
+        dgram.extend_from_slice(b"payload");
+        assert_eq!(parse_datagram(&dgram, 16384), Some(&b"payload"[..]));
+    }
+
+    #[test]
+    fn from_singbox_parses_throne_style() {
+        let v: serde_json::Value = serde_json::json!({
+            "type": "masque",
+            "tag": "warp",
+            "server": "162.159.198.1",
+            "server_port": 443,
+            "private_key": "MHgA",
+            "peer_public_key": "MFkwA",
+            "address": ["100.96.0.2/32"],
+            "mtu": 1280,
+            "tls": { "enabled": true, "server_name": "client-masque.cloudflareclient.com" },
+        });
+        let cfg = MasqueConfig::from_singbox(&v).unwrap();
+        assert_eq!(cfg.server, "162.159.198.1");
+        assert_eq!(cfg.server_port, 443);
+        assert_eq!(cfg.local_address, vec!["100.96.0.2/32".to_string()]);
+        assert_eq!(cfg.sni.as_deref(), Some("client-masque.cloudflareclient.com"));
+        assert_eq!(cfg.mtu, Some(1280));
+    }
+}

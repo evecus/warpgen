@@ -5,6 +5,8 @@ members = [
     "crates/warpgen-scan",
     "crates/warpgen-bin",
     "crates/warpgen-wg",
+    "crates/warpgen-netstack",
+    "crates/warpgen-masque",
     "crates/warpgen-client",
 ]
 default-members = ["crates/warpgen-bin"]

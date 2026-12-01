@@ -1,20 +1,20 @@
-//! WireGuard 隧道内的用户态 TCP/IP 协议栈（smoltcp）。
+//! 隧道内的用户态 TCP/IP 协议栈（smoltcp），传输无关。
 //!
-//! WG 隧道承载的是 IP 包：dial 出的 TCP/UDP 会话由本模块的 smoltcp Interface
-//! 封装成 IP 包交给 WG 加密，WG 解密出的 IP 包注入回本栈拆封。
-//! （结构对齐 reflex netstack / ant wg_stack 的 mpsc 化 smoltcp Device。）
+//! 隧道承载的是 IP 包：dial 出的 TCP/UDP 会话由 smoltcp Interface 封装成
+//! IP 包交给上层传输加密（WireGuard / MASQUE CONNECT-IP），传输层解出的
+//! 明文 IP 包注入回本栈拆封。
 //!
 //! IP 包出口/入口：
-//! - 出口（栈 → WG）：`Device::transmit` 的 tx token 把包 push 进 tx channel，
-//!   由 lib.rs 的 wire task `Tunn::encapsulate` 后发 endpoint；
-//! - 入口（WG → 栈）：wire task `Tunn::decapsulate` 得到明文 IP 包，经 rx injector
-//!   进入 `Device::receive` 的 rx queue，由 poll task 驱动 `iface.poll` 消费。
+//! - 出口（栈 → 传输）：`Device::transmit` 的 tx token 把包 push 进 tx channel，
+//!   由调用方的 wire task 加密/封装后发 endpoint；
+//! - 入口（传输 → 栈）：wire task 解出的明文 IP 包经 rx injector 进入
+//!   `Device::receive` 的 rx queue，由 poll task 驱动 `iface.poll` 消费。
 //!
 //! 唤醒模型：
 //! - 应用 → 栈（新数据/新 dial）：`StackCmd::Nudge` 唤醒 poll task；
 //! - 栈 → 应用（数据就绪/连接建立）：poll task 直接 wake 应用注册的 AtomicWaker。
 
-use anyhow::Result;
+use anyhow::{Result, Context as _};
 use futures::task::AtomicWaker;
 use smoltcp::{
     iface::{Interface, SocketHandle, SocketSet},
@@ -80,7 +80,7 @@ impl PortAlloc {
         }
         Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
-            "wg: ephemeral local port pool exhausted",
+            "stack: ephemeral local port pool exhausted",
         ))
     }
 
@@ -310,7 +310,7 @@ pub struct StackNudger {
 }
 
 impl StackNudger {
-    pub(crate) fn nudge(&self) {
+    pub fn nudge(&self) {
         if let Some(tx) = self.cmd_tx.upgrade() {
             let _ = tx.send(StackCmd::Nudge);
         }
@@ -318,7 +318,7 @@ impl StackNudger {
 }
 
 impl StackHandle {
-    pub(crate) fn nudger(&self) -> StackNudger {
+    pub fn nudger(&self) -> StackNudger {
         StackNudger {
             cmd_tx: self.cmd_tx.downgrade(),
         }
@@ -334,11 +334,11 @@ impl StackHandle {
     }
 
     /// dial TCP：创建 socket + connect，等待 Established（或失败）。
-    pub(crate) async fn connect_tcp(
+    pub async fn connect_tcp(
         &self,
         local: SocketAddr,
         remote: SocketAddr,
-    ) -> io::Result<WgTcpStream> {
+    ) -> io::Result<IpTcpStream> {
         let port = self.alloc_port()?;
         // smoltcp 要求 connect 的本地端口非 0；调用方传进来的 local 端口恒为 0，
         // 必须把这里分配的临时端口填进去，否则 socket.connect 直接返回 Unaddressable。
@@ -358,14 +358,14 @@ impl StackHandle {
                 Err(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
-                        "wg stack closed",
+                        "netstack closed",
                     ))
                 }
             }
             wait_established(&handle).await
         };
         match tokio::time::timeout(CONNECT_WAIT, established).await {
-            Ok(Ok(())) => Ok(WgTcpStream {
+            Ok(Ok(())) => Ok(IpTcpStream {
                 local,
                 remote,
                 handle,
@@ -382,14 +382,14 @@ impl StackHandle {
                 self.send_cmd(StackCmd::Nudge);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("wg tcp connect {remote} timed out"),
+                    format!("stack tcp connect {remote} timed out"),
                 ))
             }
         }
     }
 
-    /// dial UDP：绑定本地端口，返回 WgUdpSession。
-    pub(crate) async fn bind_udp(&self, local: SocketAddr) -> io::Result<WgUdpSession> {
+    /// dial UDP：绑定本地端口，返回 IpUdpSession。
+    pub async fn bind_udp(&self, local: SocketAddr) -> io::Result<IpUdpSession> {
         let port = self.alloc_port()?;
         let handle = Arc::new(UdpHandle::new(port));
         let (tx, rx) = oneshot::channel();
@@ -399,7 +399,7 @@ impl StackHandle {
             reply: tx,
         });
         match tokio::time::timeout(CONNECT_WAIT, rx).await {
-            Ok(Ok(Ok(()))) => Ok(WgUdpSession {
+            Ok(Ok(Ok(()))) => Ok(IpUdpSession {
                 stack: self.clone(),
                 handle,
             }),
@@ -411,7 +411,7 @@ impl StackHandle {
                 self.ports.lock().unwrap().free(port);
                 Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "wg udp bind failed or timed out",
+                    "stack udp bind failed or timed out",
                 ))
             }
         }
@@ -423,7 +423,7 @@ async fn wait_established(handle: &TcpStreamHandle) -> io::Result<()> {
     let refused = || {
         io::Error::new(
             io::ErrorKind::ConnectionRefused,
-            "wg tcp connection failed (RST / no route in tunnel)",
+            "stack tcp connection failed (RST / no route in tunnel)",
         )
     };
     std::future::poll_fn(|cx| {
@@ -445,13 +445,13 @@ async fn wait_established(handle: &TcpStreamHandle) -> io::Result<()> {
 
 // ── smoltcp Device（mpsc 化）─────────────────────────────────────────────────
 
-struct WgDevice {
+struct IpDevice {
     rx_queue: mpsc::UnboundedReceiver<Vec<u8>>,
     tx_sender: mpsc::Sender<Vec<u8>>,
     caps: DeviceCapabilities,
 }
 
-impl Device for WgDevice {
+impl Device for IpDevice {
     type RxToken<'a> = RxTokenImpl;
     type TxToken<'a> = TxTokenImpl<'a>;
 
@@ -506,15 +506,15 @@ impl TxToken for TxTokenImpl<'_> {
 
 // ── 栈创建 + poll task ───────────────────────────────────────────────────────
 
-pub(crate) struct WgStack;
+pub struct IpStack;
 
-impl WgStack {
+impl IpStack {
     /// 创建栈并启动 poll task。
     ///
     /// 返回 (StackHandle, tx_rx, rx_tx)：
     /// - `tx_rx`：栈产出的 IP 包（WG 出站，wire task 拿去 encapsulate）；
     /// - `rx_tx`：WG 解密出的明文 IP 包注入口（wire task 持有）。
-    pub(crate) fn spawn(
+    pub fn spawn(
         mtu: u32,
         local_cidrs: &[IpCidr],
         v4_gateway: Option<std::net::Ipv4Addr>,
@@ -531,7 +531,7 @@ impl WgStack {
         let mut caps = DeviceCapabilities::default();
         caps.max_transmission_unit = mtu as usize;
         caps.medium = Medium::Ip;
-        let mut device = WgDevice {
+        let mut device = IpDevice {
             rx_queue,
             tx_sender,
             caps,
@@ -576,7 +576,7 @@ fn udp_dgram_buf(mtu: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 async fn poll_loop(
     mut iface: Interface,
-    mut device: WgDevice,
+    mut device: IpDevice,
     mut cmd_rx: mpsc::UnboundedReceiver<StackCmd>,
     ports: Arc<StdMutex<PortAlloc>>,
     mtu: usize,
@@ -687,7 +687,7 @@ fn apply_cmd(
                 }
                 Err(e) => {
                     let _ = reply.send(Err(io::Error::other(format!(
-                        "wg tcp connect {remote}: {e:?}"
+                        "stack tcp connect {remote}: {e:?}"
                     ))));
                 }
             }
@@ -820,7 +820,7 @@ fn pump_tcp(
                 if let Some(reply) = pending_connect.remove(&h) {
                     let _ = reply.send(Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
-                        format!("wg tcp connect failed in tunnel (state {:?})", socket.state()),
+                        format!("stack tcp connect failed in tunnel (state {:?})", socket.state()),
                     )));
                 }
             }
@@ -932,14 +932,14 @@ fn finish_tcp(
 
 // ── 应用侧 TCP 流（实现 AsyncRead/AsyncWrite）────────────────────────────────
 
-pub struct WgTcpStream {
+pub struct IpTcpStream {
     local: SocketAddr,
     remote: SocketAddr,
     pub(crate) handle: Arc<TcpStreamHandle>,
     stack: StackHandle,
 }
 
-impl Drop for WgTcpStream {
+impl Drop for IpTcpStream {
     fn drop(&mut self) {
         self.handle.socket_dropped.store(true, Ordering::Release);
         self.handle.read_closed.store(true, Ordering::Release);
@@ -950,16 +950,16 @@ impl Drop for WgTcpStream {
     }
 }
 
-impl std::fmt::Debug for WgTcpStream {
+impl std::fmt::Debug for IpTcpStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WgTcpStream")
+        f.debug_struct("IpTcpStream")
             .field("local", &self.local)
             .field("remote", &self.remote)
             .finish()
     }
 }
 
-impl tokio::io::AsyncRead for WgTcpStream {
+impl tokio::io::AsyncRead for IpTcpStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -991,7 +991,7 @@ impl tokio::io::AsyncRead for WgTcpStream {
     }
 }
 
-impl tokio::io::AsyncWrite for WgTcpStream {
+impl tokio::io::AsyncWrite for IpTcpStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1037,12 +1037,12 @@ impl tokio::io::AsyncWrite for WgTcpStream {
 
 // ── 应用侧 UDP 会话 ──────────────────────────────────────────────────────────
 
-pub struct WgUdpSession {
+pub struct IpUdpSession {
     stack: StackHandle,
     handle: Arc<UdpHandle>,
 }
 
-impl Drop for WgUdpSession {
+impl Drop for IpUdpSession {
     fn drop(&mut self) {
         {
             let mut q = self.handle.rx_queue.lock().unwrap();
@@ -1054,7 +1054,7 @@ impl Drop for WgUdpSession {
     }
 }
 
-impl WgUdpSession {
+impl IpUdpSession {
     pub async fn send_to(&self, data: &[u8], dst: SocketAddr) -> Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -1083,5 +1083,69 @@ impl WgUdpSession {
             Poll::Pending
         })
         .await
+    }
+}
+
+// ── 地址辅助 ─────────────────────────────────────────────────────────────────
+
+/// 解析隧道内本机地址列表（`100.96.0.2/32` 形式，裸地址自动补 /32、/128）。
+/// 返回 (smoltcp CIDR 列表, 首个 IPv4, 首个 IPv6)。`label` 用于错误信息。
+pub fn local_cidrs(
+    addresses: &[String],
+    label: &str,
+) -> anyhow::Result<(
+    Vec<smoltcp::wire::IpCidr>,
+    Option<std::net::IpAddr>,
+    Option<std::net::IpAddr>,
+)> {
+    use smoltcp::wire::{IpAddress, IpCidr};
+    let mut cidrs = Vec::new();
+    let mut v4 = None;
+    let mut v6 = None;
+    for s in addresses {
+        let s = s.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let text = if s.contains('/') {
+            s.to_string()
+        } else if s.contains(':') {
+            format!("{s}/128")
+        } else {
+            format!("{s}/32")
+        };
+        let net: ipnet::IpNet = text
+            .parse()
+            .with_context(|| format!("{label}: local address `{s}`"))?;
+        cidrs.push(IpCidr::new(IpAddress::from(net.addr()), net.prefix_len()));
+        match net.addr() {
+            std::net::IpAddr::V4(ip) => v4.get_or_insert(std::net::IpAddr::V4(ip)),
+            std::net::IpAddr::V6(ip) => v6.get_or_insert(std::net::IpAddr::V6(ip)),
+        };
+    }
+    if cidrs.is_empty() {
+        anyhow::bail!("{label}: local address list is empty");
+    }
+    Ok((cidrs, v4, v6))
+}
+
+/// 从目标地址族选本地源地址；无对应族地址时 fail-fast。
+pub fn pick_local_ip(
+    local_v4: Option<std::net::IpAddr>,
+    local_v6: Option<std::net::IpAddr>,
+    dst: std::net::IpAddr,
+) -> std::io::Result<std::net::IpAddr> {
+    use std::io::ErrorKind;
+    match (dst, local_v4, local_v6) {
+        (std::net::IpAddr::V4(_), Some(v4), _) => Ok(v4),
+        (std::net::IpAddr::V6(_), _, Some(v6)) => Ok(v6),
+        (std::net::IpAddr::V4(_), None, _) => Err(std::io::Error::new(
+            ErrorKind::AddrNotAvailable,
+            "netstack: no local address for IPv4",
+        )),
+        (std::net::IpAddr::V6(_), _, None) => Err(std::io::Error::new(
+            ErrorKind::AddrNotAvailable,
+            "netstack: no local address for IPv6",
+        )),
     }
 }

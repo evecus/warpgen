@@ -11,7 +11,8 @@
 //! mixed / tproxy 入站
 //!   └─ router 决策（域名/IP 规则 → warp / direct / block）
 //!        ├─ direct 出站
-//!        └─ warp 出站（warpgen-wg：smoltcp 栈 + boringtun）
+//!        └─ warp 出站（tunnel_protocol: wireguard = warpgen-wg（smoltcp + boringtun）
+//!           / masque = warpgen-masque（smoltcp + CONNECT-IP over QUIC））
 //! ```
 
 pub mod dns;
@@ -61,9 +62,12 @@ impl Policy {
 /// 客户端整体配置。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ClientConfig {
-    /// WARP 身份（sing-box wireguard outbound JSON 可直接反序列化到 `warp` 字段）。
+    /// WARP 身份（sing-box wireguard / masque outbound JSON，按 tunnel_protocol 解析）。
     #[serde(default)]
     pub warp: Option<serde_json::Value>,
+    /// 隧道底层协议：`wireguard`（默认）或 `masque`。
+    #[serde(default)]
+    pub tunnel_protocol: Option<String>,
     /// mixed（HTTP + SOCKS）监听地址。
     #[serde(default)]
     pub mixed_bind: Option<String>,
@@ -139,11 +143,14 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
     )?);
 
     // warp 出站先建：manager 与代理 DNS 共用同一条隧道。
+    let protocol = match &config.tunnel_protocol {
+        Some(s) => outbound::warp::TunnelProtocol::parse(s)?,
+        None => outbound::warp::TunnelProtocol::WireGuard,
+    };
     let warp_dialer: Option<Arc<dyn outbound::OutboundDialer>> = match &config.warp {
-        Some(v) => {
-            let wg_cfg = warpgen_wg::WgConfig::from_singbox(v).context("parse warp config")?;
-            Some(Arc::new(outbound::warp::WarpOutbound::new(wg_cfg).await?))
-        }
+        Some(v) => Some(Arc::new(
+            outbound::warp::WarpOutbound::new(protocol, v).await?,
+        )),
         None => None,
     };
     let manager = Arc::new(outbound::OutboundManager::new(warp_dialer.clone()));

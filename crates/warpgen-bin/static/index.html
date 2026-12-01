@@ -144,6 +144,13 @@
           <input id="tunnelTproxy" placeholder="留空则不启用">
         </div>
         <div>
+          <label>隧道协议</label>
+          <select id="tunnelProtocol" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
+            <option value="wireguard">wireguard（UDP 2408 端点）</option>
+            <option value="masque">masque（CONNECT-IP over QUIC/443）</option>
+          </select>
+        </div>
+        <div>
           <label>默认出站</label>
           <select id="tunnelOutbound" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
             <option value="warp">warp（WARP 隧道）</option>
@@ -215,7 +222,7 @@
           <td>${escapeHtml(x.name)}</td>
           <td>${escapeHtml(x.endpoint)}</td>
           <td>${escapeHtml(x.created_at)}</td>
-          <td><a href="/api/configs/${x.id}/download">下载</a> ·
+          <td><a href="/api/configs/${x.id}/download?type=wg">下载 WG</a>${x.has_masque ? ' · <a href="/api/configs/' + x.id + '/download?type=masque">下载 MASQUE</a>' : ''} ·
               <a href="#" onclick="deleteConfig(${x.id}); return false;">删除</a></td>
         </tr>`).join('') || '<tr><td colspan="5" class="muted">暂无配置</td></tr>';
       $('tunnelConfig').innerHTML = items.map((x) =>
@@ -246,6 +253,7 @@
       $('tunnelMixed').value = s.tunnel_mixed_bind || '127.0.0.1:2080';
       $('tunnelTproxy').value = s.tunnel_tproxy_bind || '';
       $('tunnelOutbound').value = s.tunnel_outbound || 'warp';
+      $('tunnelProtocol').value = s.tunnel_protocol || 'wireguard';
       $('tunnelRules').value = (s.tunnel_rules || []).join('\n');
       $('tunnelDnsDirect').value = (s.tunnel_dns_direct || []).join(',');
       $('tunnelDnsWarp').value = (s.tunnel_dns_warp || []).join(',');
@@ -414,6 +422,7 @@
         tunnel_mixed_bind: $('tunnelMixed').value || '127.0.0.1:2080',
         tunnel_tproxy_bind: $('tunnelTproxy').value || '',
         tunnel_outbound: $('tunnelOutbound').value || 'warp',
+        tunnel_protocol: $('tunnelProtocol').value || 'wireguard',
         tunnel_rules: $('tunnelRules').value.split('\n').map((x) => x.trim()).filter(Boolean),
         tunnel_dns_direct: $('tunnelDnsDirect').value.split(',').map((x) => x.trim()).filter(Boolean),
         tunnel_dns_warp: $('tunnelDnsWarp').value.split(',').map((x) => x.trim()).filter(Boolean),

@@ -7,7 +7,7 @@ use aes_gcm::{
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}},
@@ -51,6 +51,7 @@ struct RuntimeSettings {
     tunnel_dns_warp: Vec<String>,
     tunnel_dns_hijack_bind: String,
     tunnel_sniff: bool,
+    tunnel_protocol: String,
 }
 
 impl Default for RuntimeSettings {
@@ -72,6 +73,7 @@ impl Default for RuntimeSettings {
             tunnel_dns_warp: Vec::new(),
             tunnel_dns_hijack_bind: String::new(),
             tunnel_sniff: true,
+            tunnel_protocol: "wireguard".into(),
         }
     }
 }
@@ -217,6 +219,10 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<RuntimeSettings> {
             "tunnel_sniff" => {
                 settings.tunnel_sniff = serde_json::from_str(&value).unwrap_or(settings.tunnel_sniff)
             }
+            "tunnel_protocol" => {
+                settings.tunnel_protocol =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_protocol)
+            }
             "data_key" => {} // 加密密钥由 resolve_data_key 单独处理，不进 settings 内存结构
             _ => {}
         }
@@ -260,6 +266,10 @@ async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow:
             serde_json::to_string(&settings.tunnel_dns_hijack_bind)?,
         ),
         ("tunnel_sniff", serde_json::to_string(&settings.tunnel_sniff)?),
+        (
+            "tunnel_protocol",
+            serde_json::to_string(&settings.tunnel_protocol)?,
+        ),
     ];
     for (key, value) in entries {
         sqlx::query(
@@ -480,43 +490,51 @@ async fn generate(State(state): State<AppState>, Json(body): Json<GenerateReques
             proxy: settings.proxy.filter(|s| !s.is_empty()),
             api_hosts: settings.api_hosts,
         };
-        match register(&options).await {
-            Ok(identity) => match identity.to_singbox() {
-                Ok(config) => {
-                    let config_text = serde_json::to_string_pretty(&config).unwrap_or_default();
-                    let private_enc = encrypt_field(&key, identity.private_key.as_bytes()).unwrap_or_default();
-                    let token_enc = encrypt_field(&key, identity.token.as_bytes()).unwrap_or_default();
-                    let license_enc = encrypt_field(&key, identity.license.as_bytes()).unwrap_or_default();
-                    let endpoint = identity.endpoint.clone();
-                    let result = sqlx::query(
-                        "INSERT INTO configs(name, singbox_json, private_key_enc, token_enc, license_enc, endpoint, created_at) \
-                         VALUES(?, ?, ?, ?, ?, ?, ?)",
-                    )
-                    .bind(name)
-                    .bind(&config_text)
-                    .bind(private_enc)
-                    .bind(token_enc)
-                    .bind(license_enc)
-                    .bind(endpoint)
-                    .bind(now_str())
-                    .execute(&pool)
-                    .await;
-                    match result {
-                        Ok(_) => {
-                            let _ = finish_job(&pool, &task_job_id, "generated").await;
-                            broadcast_event(&tx, &task_job_id, "done", serde_json::json!({"ok": true}));
-                        }
-                        Err(e) => {
-                            let _ = fail_job(&pool, &task_job_id, &e.to_string()).await;
-                            broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": e.to_string()}));
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = fail_job(&pool, &task_job_id, &e.to_string()).await;
-                    broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": e.to_string()}));
-                }
-            },
+        // 两份配置来自两台设备：Cloudflare 一台设备 enroll 后 tunnel_type 会切换，
+        // WG / MASQUE 不能在同一设备上并存。
+        let result = async {
+            let identity = register(&options).await?;
+            let wg_json = identity.to_singbox()?;
+            let wg_text = serde_json::to_string_pretty(&wg_json)?;
+
+            // WG 侧加密字段。
+            let private_enc = encrypt_field(&key, identity.private_key.as_bytes()).unwrap_or_default();
+            let token_enc = encrypt_field(&key, identity.token.as_bytes()).unwrap_or_default();
+            let license_enc = encrypt_field(&key, identity.license.as_bytes()).unwrap_or_default();
+
+            // MASQUE 设备：注册 + enroll 换 P-256 密钥。
+            let masque = warpgen_core::register_masque(&options).await?;
+            let masque_json = masque.to_singbox();
+            let masque_text = serde_json::to_string_pretty(&masque_json)?;
+            let masque_key_enc = encrypt_field(&key, masque.private_key.as_bytes()).unwrap_or_default();
+            let masque_token_enc = encrypt_field(&key, masque.token.as_bytes()).unwrap_or_default();
+            let masque_license_enc = encrypt_field(&key, masque.license.as_bytes()).unwrap_or_default();
+
+            sqlx::query(
+                "INSERT INTO configs(name, singbox_json, private_key_enc, token_enc, license_enc, endpoint, masque_json, masque_key_enc, masque_token_enc, masque_license_enc, created_at) \
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&name)
+            .bind(&wg_text)
+            .bind(&private_enc)
+            .bind(&token_enc)
+            .bind(&license_enc)
+            .bind(&identity.endpoint)
+            .bind(&masque_text)
+            .bind(&masque_key_enc)
+            .bind(&masque_token_enc)
+            .bind(&masque_license_enc)
+            .bind(now_str())
+            .execute(&pool)
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        }.await;
+
+        match result {
+            Ok(()) => {
+                let _ = finish_job(&pool, &task_job_id, "generated").await;
+                broadcast_event(&tx, &task_job_id, "done", serde_json::json!({"ok": true}));
+            }
             Err(e) => {
                 let _ = fail_job(&pool, &task_job_id, &e.to_string()).await;
                 broadcast_event(&tx, &task_job_id, "error", serde_json::json!({"error": e.to_string()}));
@@ -529,7 +547,7 @@ async fn generate(State(state): State<AppState>, Json(body): Json<GenerateReques
 
 async fn list_configs(State(state): State<AppState>) -> Response {
     let rows = match sqlx::query(
-        "SELECT id, name, endpoint, created_at FROM configs ORDER BY id DESC LIMIT 100",
+        "SELECT id, name, endpoint, created_at, masque_json != '' AS has_masque FROM configs ORDER BY id DESC LIMIT 100",
     )
     .fetch_all(&state.pool)
     .await
@@ -544,27 +562,49 @@ async fn list_configs(State(state): State<AppState>) -> Response {
             "name": row.try_get::<String, _>("name").unwrap_or_default(),
             "endpoint": row.try_get::<String, _>("endpoint").unwrap_or_default(),
             "created_at": row.try_get::<String, _>("created_at").unwrap_or_default(),
+            "has_masque": row.try_get::<bool, _>("has_masque").unwrap_or(false),
         }));
     }
     Json(serde_json::json!(items)).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct DownloadQuery {
+    /// `wg`（默认）下载 wireguard 配置，`masque` 下载 MASQUE 配置。
+    #[serde(default)]
+    r#type: Option<String>,
+}
+
 async fn download_config(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(q): Query<DownloadQuery>,
 ) -> Response {
-    let text: Option<String> = sqlx::query_scalar("SELECT singbox_json FROM configs WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
+    let column = match q.r#type.as_deref().unwrap_or("wg") {
+        "wg" | "wireguard" | "" => "singbox_json",
+        "masque" => "masque_json",
+        _ => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid type"}))).into_response();
+        }
+    };
+    let text: Option<String> =
+        sqlx::query_scalar::<_, String>(&format!("SELECT {column} FROM configs WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+    let filename = match column {
+        "masque_json" => "warp-masque-singbox.json",
+        _ => "warp-singbox.json",
+    };
     match text {
         Some(text) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "application/json"),
-                (header::CONTENT_DISPOSITION, "attachment; filename=warp-singbox.json"),
+                (header::CONTENT_DISPOSITION, &format!("attachment; filename={filename}")),
             ],
             text,
         )
@@ -781,6 +821,7 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "tunnel_dns_warp": settings.tunnel_dns_warp,
         "tunnel_dns_hijack_bind": settings.tunnel_dns_hijack_bind,
         "tunnel_sniff": settings.tunnel_sniff,
+        "tunnel_protocol": settings.tunnel_protocol,
     }))
     .into_response()
 }
@@ -789,6 +830,9 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(body): Json<RuntimeSettings>,
 ) -> Response {
+    if warpgen_client::outbound::warp::TunnelProtocol::parse(&body.tunnel_protocol).is_err() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid tunnel_protocol"}))).into_response();
+    }
     if body.scan_ports.contains(&0) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid port"}))).into_response();
     }
@@ -863,19 +907,34 @@ async fn start_tunnel_core(
     if st.handle.is_some() {
         return Err((StatusCode::CONFLICT, "tunnel already running".to_string()));
     }
-    let row = sqlx::query("SELECT name, singbox_json FROM configs WHERE id = ?")
-        .bind(config_id)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
-    let Some((name, singbox_json)) = row.map(|r| (
+    let settings_pre = state.settings.read().await.clone();
+    let protocol = warpgen_client::outbound::warp::TunnelProtocol::parse(&settings_pre.tunnel_protocol)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    // wireguard 用 singbox_json，masque 用 masque_json（生成时两份并存）。
+    let json_column = match protocol {
+        warpgen_client::outbound::warp::TunnelProtocol::WireGuard => "singbox_json",
+        warpgen_client::outbound::warp::TunnelProtocol::Masque => "masque_json",
+    };
+    let row = sqlx::query(&format!(
+        "SELECT name, {json_column} AS tunnel_json FROM configs WHERE id = ?"
+    ))
+    .bind(config_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some((name, tunnel_json)) = row.map(|r| (
         r.try_get::<String, _>("name").unwrap_or_default(),
-        r.try_get::<String, _>("singbox_json").unwrap_or_default(),
+        r.try_get::<String, _>("tunnel_json").unwrap_or_default(),
     )) else {
         return Err((StatusCode::NOT_FOUND, "config not found".to_string()));
     };
-    let mut warp: serde_json::Value = serde_json::from_str(&singbox_json)
+    if tunnel_json.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("config has no {} payload", protocol.as_str()),
+        ));
+    }
+    let mut warp: serde_json::Value = serde_json::from_str(&tunnel_json)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad config: {e}")))?;
 
     // 若选了扫描端点，覆盖 WARP 配置的 server/server_port（保留私钥与 reserved 不变）。
@@ -890,6 +949,7 @@ async fn start_tunnel_core(
     let settings = state.settings.read().await.clone();
     let cfg = warpgen_client::ClientConfig {
         warp: Some(warp),
+        tunnel_protocol: Some(protocol.as_str().to_string()),
         mixed_bind: Some(settings.tunnel_mixed_bind.clone()).filter(|s| !s.is_empty()),
         tproxy_bind: Some(settings.tunnel_tproxy_bind.clone()).filter(|s| !s.is_empty()),
         outbound: Some(settings.tunnel_outbound.clone()),

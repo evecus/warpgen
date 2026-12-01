@@ -22,4 +22,6 @@ socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+warpgen-netstack = { path = "../warpgen-netstack" }
+warpgen-masque = { path = "../warpgen-masque" }
 warpgen-wg = { path = "../warpgen-wg" }
