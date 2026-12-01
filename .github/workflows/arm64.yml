@@ -34,6 +34,9 @@ jobs:
           # musl-tools only ships a C compiler; BoringSSL (quiche) also needs a C++ one
           CC_aarch64_unknown_linux_musl: musl-gcc
           CXX_aarch64_unknown_linux_musl: g++
+          # Ubuntu's g++ enables _FORTIFY_SOURCE by default (glibc-only __memcpy_chk); disable for musl
+          CFLAGS_aarch64_unknown_linux_musl: -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+          CXXFLAGS_aarch64_unknown_linux_musl: -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 
       - name: Collect artifact
         run: |
