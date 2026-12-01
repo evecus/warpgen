@@ -25,6 +25,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub use wg_stack::{StackHandle, WgTcpStream, WgUdpSession};
+use wg_stack::StackNudger;
 
 /// 默认隧道 MTU（wireguard-go 同款）。
 pub const DEFAULT_MTU: u32 = 1420;
@@ -186,7 +187,7 @@ impl WgOutbound {
             TUNN_INDEX,
             None,
         );
-        tokio::spawn(wire_task(tunn, udp, endpoint, reserved, tx_rx, rx_tx, stack.clone()));
+        tokio::spawn(wire_task(tunn, udp, endpoint, reserved, tx_rx, rx_tx, stack.nudger()));
 
         tracing::info!(
             "wireguard outbound ready (mtu={mtu}, keepalive={keepalive}s, reserved={:?})",
@@ -244,7 +245,7 @@ async fn wire_task(
     reserved: [u8; 3],
     mut tx_rx: mpsc::Receiver<Vec<u8>>,
     rx_tx: mpsc::UnboundedSender<Vec<u8>>,
-    stack: StackHandle,
+    stack: StackNudger,
 ) {
     let mut rx_buf = vec![0u8; WIRE_BUF];
     let mut enc_buf = vec![0u8; WIRE_BUF + 64];
@@ -306,7 +307,7 @@ async fn on_endpoint_packet(
     datagram: &[u8],
     enc_buf: &mut [u8],
     rx_tx: &mpsc::UnboundedSender<Vec<u8>>,
-    stack: &StackHandle,
+    stack: &StackNudger,
     reserved: &[u8; 3],
 ) -> Result<()> {
     use boringtun::noise::TunnResult;
@@ -395,5 +396,47 @@ pub fn pick_local_ip(
             std::io::ErrorKind::AddrNotAvailable,
             "wireguard: no local-address for IPv6",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_cfg() -> WgConfig {
+        // 随机但合法的 32 字节密钥；端点指向本机一个无人监听的 UDP 端口，不会真正握手成功。
+        WgConfig {
+            private_key: BASE64_STANDARD.encode([5u8; 32]),
+            peer_public_key: BASE64_STANDARD.encode([9u8; 32]),
+            server: "127.0.0.1".into(),
+            server_port: 9,
+            local_address: vec!["100.96.0.2/32".into()],
+            reserved: Some(vec![1, 2, 3]),
+            mtu: None,
+            persistent_keepalive: None,
+        }
+    }
+
+    /// 扫描会反复创建临时隧道：WgOutbound 被 drop 后，栈 poll task 与 wire task 必须退出，
+    /// 否则每个候选端点都会永久残留两个 task + 一个 UDP socket，并持续向 Cloudflare 发保活。
+    #[tokio::test]
+    async fn dropping_outbound_stops_background_tasks() {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+        let out = WgOutbound::new(&dummy_cfg()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(metrics.num_alive_tasks() > baseline, "tunnel tasks should be running");
+        drop(out);
+        for _ in 0..40 {
+            if metrics.num_alive_tasks() == baseline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "tunnel tasks leaked after drop: {} alive, baseline {}",
+            metrics.num_alive_tasks(),
+            baseline
+        );
     }
 }

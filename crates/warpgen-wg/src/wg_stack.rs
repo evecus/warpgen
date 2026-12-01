@@ -301,15 +301,32 @@ pub struct StackHandle {
     ports: Arc<StdMutex<PortAlloc>>,
 }
 
+/// wire task 持有的弱唤醒器：只用来 nudge，不延长栈的生命周期。
+/// 若 wire task 持有强引用的 StackHandle，poll task（等所有 handle 释放）与 wire task
+/// （等 poll task 关闭 tx 通道）会互相等待，WgOutbound drop 后两个 task 永不退出。
+#[derive(Clone)]
+pub struct StackNudger {
+    cmd_tx: mpsc::WeakUnboundedSender<StackCmd>,
+}
+
+impl StackNudger {
+    pub(crate) fn nudge(&self) {
+        if let Some(tx) = self.cmd_tx.upgrade() {
+            let _ = tx.send(StackCmd::Nudge);
+        }
+    }
+}
+
 impl StackHandle {
+    pub(crate) fn nudger(&self) -> StackNudger {
+        StackNudger {
+            cmd_tx: self.cmd_tx.downgrade(),
+        }
+    }
+
     fn send_cmd(&self, cmd: StackCmd) {
         // 接收端是长驻 poll task；send 失败说明栈已死，忽略（后续 IO 自然报错）。
         let _ = self.cmd_tx.send(cmd);
-    }
-
-    /// 唤醒 poll task（wire task 注入解密 IP 包后调用，保证 ingress 即时被消费）。
-    pub(crate) fn nudge(&self) {
-        self.send_cmd(StackCmd::Nudge);
     }
 
     pub(crate) fn alloc_port(&self) -> io::Result<u16> {

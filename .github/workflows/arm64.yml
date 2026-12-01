@@ -2,6 +2,9 @@ name: linux arm64 ci
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - master
   
 env:
   BIN_NAME: warpgen

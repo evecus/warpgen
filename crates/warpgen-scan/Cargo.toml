@@ -19,3 +19,6 @@ tokio = { version = "1", features = ["net", "time", "sync", "rt"] }
 tracing = "0.1"
 warpgen-core = { path = "../warpgen-core" }
 x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "net", "time"] }

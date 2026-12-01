@@ -5,8 +5,7 @@
 //! `reserved` value in the upper three bytes of the 32-bit type field.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,12 +18,7 @@ use blake2::{
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit as AeadKeyInit, Nonce, aead::{Aead, Payload}};
 use rand::RngCore;
 use serde::Serialize;
-use tokio::{
-    net::UdpSocket,
-    sync::{Semaphore, mpsc},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::{net::UdpSocket, time::timeout};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const NOISE_CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
@@ -214,18 +208,40 @@ pub fn build_initiation(identity: &ProbeIdentity) -> Result<[u8; MESSAGE_INITIAT
     Ok(msg)
 }
 
+mod search;
+
+pub use search::{
+    Candidate, SearchOptions, Verifier, VerifyFuture, WARP_ALL_PORTS, WARP_PRIMARY_PORTS, search,
+};
+
+/// 扫描过程事件（通过 SSE 推给面板）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event")]
 pub enum ScanEvent {
+    /// `total` 是搜索预算（秒）；进度按已用秒数 / 预算秒数计。
     #[serde(rename = "started")]
     Started { total: usize },
     #[serde(rename = "progress")]
     Progress { done: usize, total: usize },
+    /// 当前阶段（找端口 / 搜索地址段 / 数据验证）。
+    #[serde(rename = "stage")]
+    Stage { name: String },
+    #[serde(rename = "log")]
+    Log { message: String },
+    /// 一个通过验证的端点。
     #[serde(rename = "found")]
     Found {
         host: String,
         port: u16,
+        /// 握手 RTT 中位数。
         rtt_ms: u64,
+        /// 握手成功次数 / 总次数。
+        ok: usize,
+        total: usize,
+        /// 握手丢包率（百分比）。
+        loss_pct: u32,
+        /// 是否通过了真实隧道的数据验证。
+        verified: bool,
     },
     #[serde(rename = "finished")]
     Finished { done: usize, found: usize },
@@ -233,136 +249,101 @@ pub enum ScanEvent {
     Error { message: String },
 }
 
-#[derive(Debug, Clone)]
-pub struct ScanOptions {
-    pub ports: Vec<u16>,
-    pub attempts: usize,
-    pub timeout: Duration,
-    pub concurrency: usize,
-    pub include_ipv6_sample: bool,
-}
-
-impl Default for ScanOptions {
-    fn default() -> Self {
-        Self {
-            ports: vec![2408, 500, 1701, 4500],
-            attempts: 1,
-            timeout: Duration::from_millis(800),
-            concurrency: 64,
-            include_ipv6_sample: true,
-        }
-    }
-}
-
-fn ipv4_addresses(base: [u8; 3], last: std::ops::Range<u16>) -> Vec<IpAddr> {
-    last.map(|l| IpAddr::V4(Ipv4Addr::new(base[0], base[1], base[2], l as u8)))
-        .collect()
-}
-
-/// Build the default Cloudflare WARP endpoint candidate list.
-pub fn default_targets(options: &ScanOptions) -> Vec<SocketAddr> {
-    let mut ips: Vec<IpAddr> = Vec::new();
-    ips.extend(ipv4_addresses([162, 159, 192], 0..256));
-    ips.extend(ipv4_addresses([162, 159, 193], 0..256));
-    ips.extend(ipv4_addresses([162, 159, 195], 0..256));
-    for i in 0..1024u32 {
-        ips.push(IpAddr::V4(Ipv4Addr::new(
-            188,
-            114,
-            96 + (i >> 8) as u8,
-            (i & 0xff) as u8,
-        )));
-    }
-    if options.include_ipv6_sample {
-        for prefix in ["2606:4700:d0::", "2606:4700:d1::"] {
-            for i in 1..=4u16 {
-                if let Ok(ip) = format!("{prefix}{i:x}").parse::<Ipv6Addr>() {
-                    ips.push(IpAddr::V6(ip));
-                }
+/// 单次握手探测。socket 已 connect 到目标，只会收到目标地址的回包；
+/// 并且只认 type=2、长度 92、receiver index 等于本次 initiation 的 sender index 的响应，
+/// 防止把串线 / 旧包 / 别的东西的回包当成握手成功。
+async fn probe_once(
+    socket: &UdpSocket,
+    identity: &ProbeIdentity,
+    wait: Duration,
+) -> Result<Option<Duration>, std::io::Error> {
+    let packet = build_initiation(identity)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let started = std::time::Instant::now();
+    socket.send(&packet).await?;
+    let mut buf = [0u8; MESSAGE_RESPONSE_SIZE + 64];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Ok(None);
+        };
+        match timeout(left, socket.recv(&mut buf)).await {
+            Ok(Ok(len))
+                if len == MESSAGE_RESPONSE_SIZE && buf[0] == 2 && buf[8..12] == packet[4..8] =>
+            {
+                return Ok(Some(started.elapsed()));
             }
+            // 收到了不符合的包：继续在剩余时间内等真正的响应。
+            Ok(Ok(_)) => continue,
+            // 对端 ICMP 不可达等：本次探测视为没有应答。
+            Ok(Err(_)) | Err(_) => return Ok(None),
         }
     }
-
-    let mut targets = Vec::with_capacity(ips.len() * options.ports.len());
-    for ip in ips {
-        for port in &options.ports {
-            targets.push(SocketAddr::new(ip, *port));
-        }
-    }
-    targets
 }
 
-async fn probe_one(
+/// 对一个端点的握手探测结果。
+#[derive(Debug, Clone, Default)]
+pub struct Probe {
+    /// 实际发出的握手次数。
+    pub sent: usize,
+    /// 收到合法响应的次数。
+    pub answered: usize,
+    /// 成功应答的 RTT 中位数。
+    pub median: Option<Duration>,
+    /// 本机原因导致无法探测（没有该地址族的路由 / socket 失败），与对端无关。
+    pub local_failure: bool,
+}
+
+fn median(values: &mut [Duration]) -> Option<Duration> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort();
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) / 2
+    })
+}
+
+/// 向 `target` 依次发 `attempts` 次握手，每次最多等 `wait`。
+pub async fn probe_target(
     identity: &ProbeIdentity,
     target: SocketAddr,
-    options: &ScanOptions,
-) -> Option<Duration> {
+    attempts: usize,
+    wait: Duration,
+) -> Probe {
+    let mut probe = Probe::default();
     let bind_addr = if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let socket = UdpSocket::bind(bind_addr).await.ok()?;
+    let Ok(socket) = UdpSocket::bind(bind_addr).await else {
+        probe.local_failure = true;
+        return probe;
+    };
+    if socket.connect(target).await.is_err() {
+        probe.local_failure = true;
+        return probe;
+    }
     let mut rtts = Vec::new();
-    for _ in 0..options.attempts {
-        let packet = build_initiation(identity).ok()?;
-        let started = std::time::Instant::now();
-        socket.send_to(&packet, target).await.ok()?;
-        let mut buf = [0u8; MESSAGE_RESPONSE_SIZE + 64];
-        match timeout(options.timeout, socket.recv_from(&mut buf)).await {
-            Ok(Ok((len, _))) if len == MESSAGE_RESPONSE_SIZE && buf[0] == 2 => {
-                rtts.push(started.elapsed());
+    for _ in 0..attempts.max(1) {
+        match probe_once(&socket, identity, wait).await {
+            Ok(Some(rtt)) => {
+                probe.sent += 1;
+                rtts.push(rtt);
             }
-            _ => {}
-        }
-    }
-    rtts.sort();
-    rtts.get(rtts.len() / 2).copied()
-}
-
-/// Run a full endpoint scan and stream progress through `tx`.
-pub async fn scan(
-    identity: ProbeIdentity,
-    options: ScanOptions,
-    tx: mpsc::Sender<ScanEvent>,
-) -> Result<()> {
-    let targets = default_targets(&options);
-    let total = targets.len();
-    let _ = tx.send(ScanEvent::Started { total }).await;
-    let identity = Arc::new(identity);
-    let semaphore = Arc::new(Semaphore::new(options.concurrency.max(1)));
-    let mut tasks = JoinSet::new();
-    let mut done = 0usize;
-    let mut found = 0usize;
-
-    for target in targets {
-        let identity = identity.clone();
-        let semaphore = semaphore.clone();
-        let options = options.clone();
-        tasks.spawn(async move {
-            let _permit = semaphore.acquire().await.expect("semaphore closed");
-            let rtt = probe_one(&identity, target, &options).await;
-            (target, rtt)
-        });
-    }
-
-    while let Some(joined) = tasks.join_next().await {
-        done += 1;
-        if let Ok((target, rtt)) = joined {
-            if let Some(rtt) = rtt {
-                found += 1;
-                let _ = tx
-                    .send(ScanEvent::Found {
-                        host: target.ip().to_string(),
-                        port: target.port(),
-                        rtt_ms: rtt.as_millis() as u64,
-                    })
-                    .await;
+            Ok(None) => probe.sent += 1,
+            Err(_) => {
+                // send 失败（ENETUNREACH 等）：没有发出去，不计入 sent。
+                if probe.sent == 0 {
+                    probe.local_failure = true;
+                }
+                break;
             }
         }
-        if done % 64 == 0 || done == total {
-            let _ = tx.send(ScanEvent::Progress { done, total }).await;
-        }
     }
-
-    let _ = tx.send(ScanEvent::Finished { done, found }).await;
-    Ok(())
+    probe.answered = rtts.len();
+    probe.median = median(&mut rtts);
+    probe
 }
 
 #[cfg(test)]
@@ -415,9 +396,74 @@ mod tests {
         assert_eq!(&zeroed[116..132], &mac1(&key, &zeroed[..116]));
     }
 
-    #[test]
-    fn default_targets_are_populated() {
-        let targets = default_targets(&ScanOptions::default());
-        assert!(targets.len() > 1000);
+    /// 起一个假端点：收到 initiation 后回 92 字节 type=2 响应，receiver index 由参数决定。
+    async fn fake_endpoint(good_receiver: bool) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if n != MESSAGE_INITIATION_SIZE {
+                    continue;
+                }
+                let mut resp = [0u8; MESSAGE_RESPONSE_SIZE];
+                resp[0] = 2;
+                if good_receiver {
+                    resp[8..12].copy_from_slice(&buf[4..8]);
+                } else {
+                    resp[8..12].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    fn test_identity() -> ProbeIdentity {
+        ProbeIdentity {
+            private_key: [7u8; 32],
+            peer_public_key: [9u8; 32],
+            reserved: [1, 2, 3],
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_matching_response_and_counts() {
+        let addr = fake_endpoint(true).await;
+        let p = probe_target(&test_identity(), addr, 3, Duration::from_millis(500)).await;
+        assert_eq!((p.sent, p.answered), (3, 3));
+        assert!(p.median.is_some());
+        assert!(!p.local_failure);
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_response_with_wrong_receiver_index() {
+        let addr = fake_endpoint(false).await;
+        let p = probe_target(&test_identity(), addr, 2, Duration::from_millis(150)).await;
+        assert_eq!((p.sent, p.answered), (2, 0));
+        assert!(p.median.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_reports_partial_loss() {
+        // 只回应第一个包的端点：应答 1 / 3。
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let mut first = true;
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if n != MESSAGE_INITIATION_SIZE || !first {
+                    continue;
+                }
+                first = false;
+                let mut resp = [0u8; MESSAGE_RESPONSE_SIZE];
+                resp[0] = 2;
+                resp[8..12].copy_from_slice(&buf[4..8]);
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        let p = probe_target(&test_identity(), addr, 3, Duration::from_millis(150)).await;
+        assert_eq!((p.sent, p.answered), (3, 1));
     }
 }

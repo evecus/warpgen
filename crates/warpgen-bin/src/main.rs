@@ -24,7 +24,7 @@ use futures_util::stream::unfold;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 use warpgen_core::{RegisterOptions, register};
-use warpgen_scan::{ProbeIdentity, ScanEvent, ScanOptions, scan as run_scan};
+use warpgen_scan::{ProbeIdentity, ScanEvent, SearchOptions, Verifier, search as run_search};
 
 #[derive(Debug, Clone, Serialize)]
 struct JobEvent {
@@ -581,21 +581,73 @@ async fn delete_config(State(state): State<AppState>, Path(id): Path<i64>) -> Re
     }
 }
 
-async fn latest_identity(pool: &SqlitePool, key: &[u8; 32]) -> anyhow::Result<ProbeIdentity> {
+/// 最新一份配置：握手探测用的身份，以及数据验证建隧道用的完整 WARP 配置（sing-box JSON）。
+async fn latest_scan_target(
+    pool: &SqlitePool,
+    key: &[u8; 32],
+) -> anyhow::Result<(ProbeIdentity, serde_json::Value)> {
     let row = sqlx::query("SELECT singbox_json, private_key_enc FROM configs ORDER BY id DESC LIMIT 1")
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| anyhow::anyhow!("no config available; generate one first"))?;
-    let json: serde_json::Value = serde_json::from_str(&row.try_get::<String, _>("singbox_json")?)?;
+    let mut json: serde_json::Value = serde_json::from_str(&row.try_get::<String, _>("singbox_json")?)?;
     let private_enc: String = row.try_get("private_key_enc")?;
     let private_b64 = String::from_utf8(decrypt_field(key, &private_enc)?)?;
     let peer = json["peer_public_key"].as_str().unwrap_or_default();
     let reserved: Vec<u8> = serde_json::from_value(json["reserved"].clone()).unwrap_or_default();
-    ProbeIdentity::from_parts(&private_b64, peer, &reserved)
+    let identity = ProbeIdentity::from_parts(&private_b64, peer, &reserved)?;
+    // 数据验证直接用这份 JSON 建隧道，确保私钥字段在里面。
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("private_key".to_string(), serde_json::json!(private_b64));
+    }
+    Ok((identity, json))
+}
+
+/// 数据验证：用候选端点建一条真实 WARP 隧道，经隧道向 1.1.1.1 发一个 HTTP 请求，
+/// 收到 HTTP 响应才算数据面可用。握手有应答只说明 UDP 通，不说明数据能走。
+fn make_verifier(warp: serde_json::Value) -> Verifier {
+    Arc::new(move |addr, data_timeout| {
+        let mut cfg_json = warp.clone();
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Some(obj) = cfg_json.as_object_mut() {
+                obj.insert("server".to_string(), serde_json::json!(addr.ip().to_string()));
+                obj.insert("server_port".to_string(), serde_json::json!(addr.port()));
+            }
+            let Ok(cfg) = warpgen_wg::WgConfig::from_singbox(&cfg_json) else {
+                return false;
+            };
+            // 握手最多再给 5 秒（候选刚有过应答），请求按 data_timeout。
+            let overall = Duration::from_secs(5) + data_timeout;
+            let attempt = async {
+                let wg = warpgen_wg::WgOutbound::new(&cfg).await.ok()?;
+                let mut stream = wg
+                    .dial_tcp(std::net::SocketAddr::from(([1, 1, 1, 1], 80)))
+                    .await
+                    .ok()?;
+                stream
+                    .write_all(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")
+                    .await
+                    .ok()?;
+                let mut head = [0u8; 8];
+                let mut got = 0;
+                while got < 5 {
+                    let n = stream.read(&mut head[got..]).await.ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                (got >= 5 && &head[..5] == b"HTTP/").then_some(())
+            };
+            // WgOutbound 随 attempt 结束被 drop，其后台 task 会随之退出。
+            matches!(tokio::time::timeout(overall, attempt).await, Ok(Some(())))
+        })
+    })
 }
 
 async fn scan_endpoints(State(state): State<AppState>) -> Response {
-    let identity = match latest_identity(&state.pool, &state.data_key).await {
+    let (identity, warp_json) = match latest_scan_target(&state.pool, &state.data_key).await {
         Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response();
@@ -606,13 +658,14 @@ async fn scan_endpoints(State(state): State<AppState>) -> Response {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let settings = state.settings.read().await.clone();
-    let options = ScanOptions {
-        ports: settings.scan_ports,
-        attempts: 1,
-        timeout: Duration::from_millis(800),
-        concurrency: settings.scan_concurrency.max(1),
-        include_ipv6_sample: true,
+    let options = SearchOptions {
+        ports: settings.scan_ports.clone(),
+        concurrency: settings.scan_concurrency.clamp(1, 256),
+        ..SearchOptions::default()
     };
+    let verifier = make_verifier(warp_json);
+    // 新一轮扫描前清掉旧结果：否则以前扫到、现在已失效的端点会一直留在列表里。
+    let _ = sqlx::query("DELETE FROM endpoints").execute(&state.pool).await;
     let pool = state.pool.clone();
     let event_tx = state.event_tx.clone();
     let event_tx_task = event_tx.clone();
@@ -623,7 +676,7 @@ async fn scan_endpoints(State(state): State<AppState>) -> Response {
 
     let (tx, mut rx) = mpsc::channel(2048);
     let handle = tokio::spawn(async move {
-        if let Err(e) = run_scan(identity, options, tx).await {
+        if let Err(e) = run_search(identity, options, Some(verifier), tx).await {
             let _ = fail_job(&pool_task, &job_id_task, &e.to_string()).await;
             broadcast_event(&event_tx_task, &job_id_task, "error", serde_json::json!({"error": e.to_string()}));
         } else {
@@ -636,11 +689,13 @@ async fn scan_endpoints(State(state): State<AppState>) -> Response {
             let name = match &event {
                 ScanEvent::Started { .. } => "started",
                 ScanEvent::Progress { .. } => "progress",
+                ScanEvent::Stage { .. } => "stage",
+                ScanEvent::Log { .. } => "log",
                 ScanEvent::Found { .. } => "found",
                 ScanEvent::Finished { .. } => "finished",
                 ScanEvent::Error { .. } => "error",
             };
-            if let ScanEvent::Found { host, port, rtt_ms } = &event {
+            if let ScanEvent::Found { host, port, rtt_ms, .. } = &event {
                 let _ = sqlx::query(
                     "INSERT INTO endpoints(host, port, rtt_ms, last_seen) VALUES(?, ?, ?, ?) \
                      ON CONFLICT(host, port) DO UPDATE SET rtt_ms = excluded.rtt_ms, last_seen = excluded.last_seen",
@@ -932,4 +987,37 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("warpgen listening on {bind}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 对一个不会应答的端点：验证器必须在超时内返回 false，且不残留隧道后台 task。
+    #[tokio::test]
+    async fn verifier_fails_closed_on_silent_endpoint_without_leaking_tasks() {
+        let warp = serde_json::json!({
+            "private_key": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=",
+            "peer_public_key": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=",
+            "server": "203.0.113.1",
+            "server_port": 2408,
+            "local_address": ["100.96.0.2/32"],
+            "reserved": [1, 2, 3],
+        });
+        let verify = make_verifier(warp);
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+        let started = std::time::Instant::now();
+        // 127.0.0.1:9 无人监听。
+        let ok = verify("127.0.0.1:9".parse().unwrap(), Duration::from_millis(200)).await;
+        assert!(!ok);
+        assert!(started.elapsed() < Duration::from_secs(8), "must respect the overall timeout");
+        for _ in 0..40 {
+            if metrics.num_alive_tasks() == baseline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("verifier leaked tunnel tasks: {} alive, baseline {baseline}", metrics.num_alive_tasks());
+    }
 }

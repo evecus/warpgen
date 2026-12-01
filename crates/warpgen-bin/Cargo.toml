@@ -33,3 +33,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 warpgen-core = { path = "../warpgen-core" }
 warpgen-scan = { path = "../warpgen-scan" }
 warpgen-client = { path = "../warpgen-client" }
+warpgen-wg = { path = "../warpgen-wg" }
