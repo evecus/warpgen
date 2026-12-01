@@ -200,11 +200,8 @@ pub fn build_initiation(identity: &ProbeIdentity) -> Result<[u8; MESSAGE_INITIAT
     let mac1_key = hash(&mac_input);
 
     let mut msg = [0u8; MESSAGE_INITIATION_SIZE];
-    let type_word = 1u32
-        | (identity.reserved[0] as u32) << 8
-        | (identity.reserved[1] as u32) << 16
-        | (identity.reserved[2] as u32) << 24;
-    msg[0..4].copy_from_slice(&type_word.to_le_bytes());
+    // mac1 必须基于 reserved=0 的标准 type 字段计算，最后再 stamp reserved。
+    msg[0..4].copy_from_slice(&1u32.to_le_bytes());
     let mut sender = [0u8; 4];
     rand::rngs::OsRng.fill_bytes(&mut sender);
     msg[4..8].copy_from_slice(&sender);
@@ -213,6 +210,7 @@ pub fn build_initiation(identity: &ProbeIdentity) -> Result<[u8; MESSAGE_INITIAT
     msg[88..116].copy_from_slice(&encrypted_timestamp);
     let calculated = mac1(&mac1_key, &msg[..116]);
     msg[116..132].copy_from_slice(&calculated);
+    msg[1..4].copy_from_slice(&identity.reserved);
     Ok(msg)
 }
 
@@ -382,6 +380,39 @@ mod tests {
         assert_eq!(msg.len(), 148);
         let type_word = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]);
         assert_eq!(type_word, 1 | (1 << 8) | (2 << 16) | (3 << 24));
+    }
+
+    #[test]
+    fn mac1_is_computed_with_zero_reserved() {
+        // Cloudflare verifies mac1 with the reserved bytes (type field 1..4) treated as zero.
+        // build_initiation must stamp reserved only AFTER computing mac1; otherwise the
+        // server's verification fails and every handshake is silently dropped (scan returns nothing).
+        let base = ProbeIdentity {
+            private_key: [7u8; 32],
+            peer_public_key: [9u8; 32],
+            reserved: [0, 0, 0],
+        };
+        let stamped = ProbeIdentity {
+            reserved: [197, 171, 166],
+            ..base.clone()
+        };
+        let m0 = build_initiation(&base).unwrap();
+        let m1 = build_initiation(&stamped).unwrap();
+        // reserved is stamped into bytes 1..4
+        assert_eq!(&m1[1..4], &[197, 171, 166]);
+        assert_eq!(&m0[1..4], &[0, 0, 0]);
+        // mac1 (bytes 116..132) must not depend on reserved.
+        // Note: ephemeral key is random, so mac1 differs via other fields; instead
+        // assert the invariant directly by recomputing over the zero-reserved header.
+        let key = {
+            let mut input = Vec::with_capacity(40);
+            input.extend_from_slice(LABEL_MAC1);
+            input.extend_from_slice(&stamped.peer_public_key);
+            hash(&input)
+        };
+        let mut zeroed = m1;
+        zeroed[1..4].fill(0);
+        assert_eq!(&zeroed[116..132], &mac1(&key, &zeroed[..116]));
     }
 
     #[test]

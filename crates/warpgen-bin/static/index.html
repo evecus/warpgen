@@ -130,6 +130,10 @@
       <div id="tunnelStatus" class="muted">未运行</div>
       <label>使用配置</label>
       <select id="tunnelConfig" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px"></select>
+      <label>WARP 端点（扫描结果，选择后覆盖配置中的 server）</label>
+      <select id="tunnelEndpoint" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
+        <option value="">使用配置默认（域名）</option>
+      </select>
       <div class="grid">
         <div>
           <label>mixed 监听（HTTP+SOCKS）</label>
@@ -222,6 +226,12 @@
       $('endpointRows').innerHTML = items.map((x) => `
         <tr><td>${escapeHtml(x.host)}</td><td>${x.port}</td><td>${x.rtt_ms} ms</td><td>${escapeHtml(x.last_seen)}</td></tr>
       `).join('') || '<tr><td colspan="4" class="muted">暂无扫描结果</td></tr>';
+      // 用扫描到的端点填充隧道下拉框（保留当前选择）
+      const sel = $('tunnelEndpoint');
+      const current = sel.value;
+      sel.innerHTML = '<option value="">使用配置默认（域名）</option>' +
+        items.map((x) => `<option value="${escapeHtml(x.host)}:${x.port}">${escapeHtml(x.host)}:${x.port} · ${x.rtt_ms}ms</option>`).join('');
+      if (current && [...sel.options].some((o) => o.value === current)) sel.value = current;
     }
 
     async function loadSettings() {
@@ -274,7 +284,7 @@
         await saveSettings();
         await api('/api/tunnel/start', {
           method: 'POST',
-          body: JSON.stringify({ config_id: configId }),
+          body: JSON.stringify({ config_id: configId, server: $('tunnelEndpoint').value || null }),
         });
         $('tunnelMsg').textContent = '已启动';
         $('tunnelMsg').className = 'ok';

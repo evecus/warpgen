@@ -746,6 +746,9 @@ async fn update_settings(
 #[derive(Debug, Deserialize)]
 struct TunnelStartRequest {
     config_id: i64,
+    /// Optional `host:port` from the scanned endpoints; overrides the config's server.
+    #[serde(default)]
+    server: Option<String>,
 }
 
 async fn tunnel_start(
@@ -768,12 +771,21 @@ async fn tunnel_start(
     )) else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "config not found"}))).into_response();
     };
-    let warp: serde_json::Value = match serde_json::from_str(&singbox_json) {
+    let mut warp: serde_json::Value = match serde_json::from_str(&singbox_json) {
         Ok(v) => v,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("bad config: {e}")}))).into_response();
         }
     };
+
+    // 若选了扫描端点，覆盖 WARP 配置的 server/server_port（保留私钥与 reserved 不变）。
+    if let Some(server) = body.server.as_deref().filter(|s| !s.is_empty()) {
+        let (host, port) = warpgen_core::split_endpoint(server);
+        if let Some(obj) = warp.as_object_mut() {
+            obj.insert("server".to_string(), serde_json::json!(host));
+            obj.insert("server_port".to_string(), serde_json::json!(port));
+        }
+    }
 
     let settings = state.settings.read().await.clone();
     let cfg = warpgen_client::ClientConfig {
