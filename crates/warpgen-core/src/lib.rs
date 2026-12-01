@@ -26,8 +26,8 @@ pub enum CoreError {
     Http(#[from] reqwest::Error),
     #[error("Cloudflare returned {status}: {body}")]
     Api { status: u16, body: String },
-    #[error("rate limited by Cloudflare, try again later")]
-    RateLimited,
+    #[error("invalid client_id (reserved) in Cloudflare response: {0}")]
+    BadReserved(String),
     #[error("Cloudflare response is missing {0}")]
     MissingField(&'static str),
     #[error("all API hosts failed: {0}")]
@@ -151,6 +151,16 @@ pub fn split_endpoint(endpoint: &str) -> (String, u16) {
     (endpoint.to_string(), 2408)
 }
 
+/// Decode Cloudflare's base64 `client_id` into the 3-byte WireGuard reserved field.
+///
+/// A malformed value is a hard error: silently falling back to an empty reserved
+/// would produce a config that looks valid but can never complete a WARP handshake.
+fn parse_reserved(client_id: &str) -> Result<Vec<u8>> {
+    BASE64_STANDARD
+        .decode(client_id)
+        .map_err(|e| CoreError::BadReserved(format!("{client_id}: {e}")))
+}
+
 #[derive(Debug, Serialize)]
 struct RegisterRequest {
     key: String,
@@ -213,6 +223,62 @@ struct EndpointInfo {
     v6: String,
 }
 
+/// Error from a single /reg attempt. `may_have_registered` records whether the
+/// server might have created a device, which decides if trying another host is safe.
+struct AttemptError {
+    message: String,
+    may_have_registered: bool,
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Perform one registration attempt against a single API host.
+async fn try_register(
+    client: &reqwest::Client,
+    body: &RegisterRequest,
+    host: &str,
+) -> std::result::Result<DeviceResponse, AttemptError> {
+    let url = format!("https://{}/{}/reg", host.trim(), API_VERSION);
+    let response = client
+        .post(&url)
+        .header("CF-Client-Version", CLIENT_VERSION)
+        .header("Content-Type", "application/json; charset=UTF-8")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| AttemptError {
+            message: format!("{host}: {e}"),
+            // reqwest surfaces connection-setup failures (DNS/TCP/TLS) as connect errors.
+            // A connect error means the server never saw the POST, so another host is safe.
+            may_have_registered: !e.is_connect(),
+        })?;
+
+    let status = response.status();
+    let text = response.text().await.map_err(|e| AttemptError {
+        message: format!("{host}: read body: {e}"),
+        may_have_registered: true,
+    })?;
+
+    if !status.is_success() {
+        return Err(AttemptError {
+            message: format!("{host}: HTTP {}: {}", status.as_u16(), text),
+            // A 4xx (except 429) is an explicit rejection — no device was created,
+            // so falling back to another host is safe. Everything else may have
+            // registered a device and must stay locked to this host.
+            may_have_registered: status.is_server_error() || status.as_u16() == 429,
+        });
+    }
+
+    serde_json::from_str(&text).map_err(|e| AttemptError {
+        message: format!("{host}: invalid JSON: {e}"),
+        may_have_registered: true,
+    })
+}
+
 /// Register a new WARP device and return its complete WireGuard identity.
 pub async fn register(options: &RegisterOptions) -> Result<Identity> {
     let keys = KeyPair::generate();
@@ -248,37 +314,19 @@ pub async fn register(options: &RegisterOptions) -> Result<Identity> {
     let mut failures = Vec::new();
     let mut device: Option<DeviceResponse> = None;
     for host in hosts {
-        let url = format!("https://{}/{}/reg", host.trim(), API_VERSION);
-        let response = client
-            .post(&url)
-            .header("CF-Client-Version", CLIENT_VERSION)
-            .header("Content-Type", "application/json; charset=UTF-8")
-            .json(&body)
-            .send()
-            .await;
-
-        match response {
-            Ok(response) => {
-                let status = response.status();
-                if status.as_u16() == 429 {
-                    return Err(CoreError::RateLimited);
-                }
-                let text = response.text().await?;
-                if !status.is_success() {
-                    return Err(CoreError::Api {
-                        status: status.as_u16(),
-                        body: text,
-                    });
-                }
-                device = Some(serde_json::from_str(&text).map_err(|e| {
-                    CoreError::Api {
-                        status: status.as_u16(),
-                        body: format!("invalid JSON: {e}"),
-                    }
-                })?);
+        match try_register(&client, &body, &host).await {
+            Ok(registered) => {
+                device = Some(registered);
                 break;
             }
-            Err(err) => failures.push(format!("{host}: {err}")),
+            Err(err) => {
+                failures.push(err.to_string());
+                // POST /reg 非幂等：连接一旦建立，服务端可能已经处理并注册了设备。
+                // 此时换 host 重试会注册出第二台设备，因此锁定在当前 host。
+                if err.may_have_registered {
+                    break;
+                }
+            }
         }
     }
 
@@ -293,9 +341,7 @@ pub async fn register(options: &RegisterOptions) -> Result<Identity> {
     } else {
         peer.endpoint.host.clone()
     };
-    let reserved = BASE64_STANDARD
-        .decode(&device.config.client_id)
-        .unwrap_or_default();
+    let reserved = parse_reserved(&device.config.client_id)?;
 
     Ok(Identity {
         device_id: device.id,
@@ -326,5 +372,16 @@ mod tests {
         let kp = KeyPair::generate();
         let restored = KeyPair::from_private(&kp.private_key).unwrap();
         assert_eq!(kp.public_key, restored.public_key);
+    }
+
+    #[test]
+    fn reserved_fail_fast() {
+        // 合法 base64 正常解码
+        assert_eq!(parse_reserved("AQID").unwrap(), vec![1, 2, 3]);
+        // 非法 base64 必须报错，而不是静默降级成空 reserved（会产出连不通的配置）
+        assert!(matches!(
+            parse_reserved("!!!not-base64!!!"),
+            Err(CoreError::BadReserved(_))
+        ));
     }
 }
