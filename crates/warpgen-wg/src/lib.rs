@@ -227,9 +227,9 @@ async fn resolve_endpoint(host: &str, port: u16) -> Result<SocketAddr> {
 
 // ── wire task：WG 数据面 IO ──────────────────────────────────────────────────
 
-/// 把 Cloudflare 的 3 字节 reserved 写进 WG 包头第 1..4 字节。
-/// 标准 WG 中这段必须为 0，WARP 用它携带 client_id 做路由；boringtun 的
-/// 包解析只看首字节 type 和 4..8 的 index，所以入站方向无需处理。
+/// 把 Cloudflare 的 3 字节 reserved 写进 WG 包头第 1..4 字节（出站方向）。
+/// 标准 WG 中这段必须为 0，WARP 用它携带 client_id 做路由；boringtun 解析
+/// 整个 32 位 type 字段，所以入站方向必须先清零这 3 字节（见 on_endpoint_packet）。
 fn stamp_reserved(pkt: &mut [u8], reserved: &[u8; 3]) {
     if pkt.len() >= 4 {
         pkt[1..4].copy_from_slice(reserved);
@@ -310,7 +310,15 @@ async fn on_endpoint_packet(
     reserved: &[u8; 3],
 ) -> Result<()> {
     use boringtun::noise::TunnResult;
-    let mut result = tunn.decapsulate(Some(endpoint.ip()), datagram, enc_buf);
+    // WARP 端点回包在 WireGuard 头的 bytes 1..4（标准规定必须为 0）里携带
+    // client_id/reserved。boringtun 的 parse_incoming_packet 会把整个 32 位
+    // type 字段与常量比对，非零 reserved 直接判 InvalidPacket。因此入站必须先
+    // 清零这 3 字节再交给 boringtun（出站由 stamp_reserved 负责写回）。
+    let mut cleaned = datagram.to_vec();
+    if cleaned.len() >= 4 {
+        cleaned[1..4].fill(0);
+    }
+    let mut result = tunn.decapsulate(Some(endpoint.ip()), &cleaned, enc_buf);
     loop {
         match result {
             TunnResult::Done => break,

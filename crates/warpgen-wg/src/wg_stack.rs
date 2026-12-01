@@ -323,6 +323,9 @@ impl StackHandle {
         remote: SocketAddr,
     ) -> io::Result<WgTcpStream> {
         let port = self.alloc_port()?;
+        // smoltcp 要求 connect 的本地端口非 0；调用方传进来的 local 端口恒为 0，
+        // 必须把这里分配的临时端口填进去，否则 socket.connect 直接返回 Unaddressable。
+        let local = SocketAddr::new(local.ip(), port);
         let handle = Arc::new(TcpStreamHandle::new(port));
         let (tx, rx) = oneshot::channel();
         self.send_cmd(StackCmd::TcpConnect {
