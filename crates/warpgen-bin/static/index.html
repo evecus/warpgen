@@ -152,11 +152,15 @@
           </select>
         </div>
         <div>
-          <label>DNS 上游（逗号分隔，可选）</label>
-          <input id="tunnelDns" placeholder="1.1.1.1,8.8.8.8">
+          <label>直连 DNS 上游（逗号分隔，可选）：direct 出站的域名用它解析，留空走系统解析</label>
+          <input id="tunnelDnsDirect" placeholder="223.5.5.5,119.29.29.29">
         </div>
         <div>
-          <label>DNS 劫持监听（UDP，可选）</label>
+          <label>代理 DNS 上游（逗号分隔，可选）：warp 出站的域名用它解析，查询经 WARP 隧道发出</label>
+          <input id="tunnelDnsWarp" placeholder="1.1.1.1,8.8.8.8">
+        </div>
+        <div>
+          <label>DNS 劫持监听（UDP，可选）：按路由规则选上游，block 域名返回空响应</label>
           <input id="tunnelDnsHijack" placeholder="留空则不启用，如 127.0.0.1:5353">
         </div>
         <div>
@@ -173,8 +177,6 @@
         <button id="tunnelStartBtn">启动隧道</button>
         <button id="tunnelStopBtn" class="secondary">停止隧道</button>
         <button id="tunnelRefreshBtn" class="secondary">刷新状态</button>
-        <button id="tunnelWarpBtn" class="secondary">切到 warp</button>
-        <button id="tunnelDirectBtn" class="secondary">切到 direct</button>
       </div>
       <div id="tunnelMsg" class="muted"></div>
     </div>
@@ -245,7 +247,8 @@
       $('tunnelTproxy').value = s.tunnel_tproxy_bind || '';
       $('tunnelOutbound').value = s.tunnel_outbound || 'warp';
       $('tunnelRules').value = (s.tunnel_rules || []).join('\n');
-      $('tunnelDns').value = (s.tunnel_dns_servers || []).join(',');
+      $('tunnelDnsDirect').value = (s.tunnel_dns_direct || []).join(',');
+      $('tunnelDnsWarp').value = (s.tunnel_dns_warp || []).join(',');
       $('tunnelDnsHijack').value = s.tunnel_dns_hijack_bind || '';
       $('tunnelSniff').value = s.tunnel_sniff === false ? 'false' : 'true';
     }
@@ -307,22 +310,6 @@
       await loadTunnelStatus();
     }
 
-    async function switchPolicy(policy) {
-      try {
-        const r = await api('/api/tunnel/policy', {
-          method: 'POST',
-          body: JSON.stringify({ policy }),
-        });
-        $('tunnelMsg').textContent = r.note ? '已保存偏好（隧道未运行）' : '已切换到 ' + policy;
-        $('tunnelMsg').className = 'ok';
-        $('tunnelOutbound').value = policy;
-      } catch (err) {
-        $('tunnelMsg').textContent = '切换失败：' + err.message;
-        $('tunnelMsg').className = 'error';
-      }
-      await loadTunnelStatus();
-    }
-
     function escapeHtml(value) {
       return String(value).replace(/[&<>"']/g, (c) => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -369,16 +356,20 @@
       }
     });
 
-    // 启动时探测鉴权模式：未设置管理员密码则免登录，直接进入面板。
+    // 启动时探测鉴权模式：未设置管理员密码则免登录，直接进入面板；
+    // 已有有效会话（HttpOnly Cookie）时也直接进入面板，避免刷新后回到登录页。
     (async function bootstrap() {
       try {
         const r = await fetch('/api/auth-mode', { credentials: 'same-origin' });
         const mode = r.ok ? await r.json() : { auth_required: true };
         if (!mode.auth_required) {
           await enterApp();
+          return;
         }
+        await api('/api/tunnel/status');
+        await enterApp();
       } catch (_) {
-        // 探测失败则保持登录页，由用户尝试登录
+        // api() 在 401 时已切到登录页；探测失败则保持登录页，由用户尝试登录
       }
     })();
 
@@ -424,7 +415,8 @@
         tunnel_tproxy_bind: $('tunnelTproxy').value || '',
         tunnel_outbound: $('tunnelOutbound').value || 'warp',
         tunnel_rules: $('tunnelRules').value.split('\n').map((x) => x.trim()).filter(Boolean),
-        tunnel_dns_servers: $('tunnelDns').value.split(',').map((x) => x.trim()).filter(Boolean),
+        tunnel_dns_direct: $('tunnelDnsDirect').value.split(',').map((x) => x.trim()).filter(Boolean),
+        tunnel_dns_warp: $('tunnelDnsWarp').value.split(',').map((x) => x.trim()).filter(Boolean),
         tunnel_dns_hijack_bind: $('tunnelDnsHijack').value || '',
         tunnel_sniff: $('tunnelSniff').value !== 'false',
       };
@@ -463,8 +455,6 @@
     $('tunnelStartBtn').addEventListener('click', startTunnel);
     $('tunnelStopBtn').addEventListener('click', stopTunnel);
     $('tunnelRefreshBtn').addEventListener('click', loadTunnelStatus);
-    $('tunnelWarpBtn').addEventListener('click', () => switchPolicy('warp'));
-    $('tunnelDirectBtn').addEventListener('click', () => switchPolicy('direct'));
 
     window.deleteConfig = deleteConfig;
   </script>

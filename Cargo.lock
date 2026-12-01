@@ -2901,6 +2901,7 @@ dependencies = [
  "warpgen-client",
  "warpgen-core",
  "warpgen-scan",
+ "warpgen-wg",
 ]
 
 [[package]]

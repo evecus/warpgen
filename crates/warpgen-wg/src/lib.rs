@@ -257,7 +257,8 @@ async fn wire_task(
             r = udp.recv(&mut rx_buf) => match r {
                 Ok(n) if n > 0 => {
                     if let Err(e) = on_endpoint_packet(
-                        &mut tunn, &udp, endpoint, &rx_buf[..n], &mut enc_buf, &rx_tx, &stack, &reserved,
+                        &mut tunn, &udp, endpoint, &rx_buf[..n],
+                        WgIoCtx { enc_buf: &mut enc_buf, rx_tx: &rx_tx, stack: &stack, reserved: &reserved },
                     ).await {
                         tracing::debug!("wireguard: endpoint packet io: {e:#}");
                     }
@@ -282,9 +283,8 @@ async fn wire_task(
                 match tunn.update_timers(&mut enc_buf) {
                     boringtun::noise::TunnResult::Done => {}
                     boringtun::noise::TunnResult::WriteToNetwork(p) => {
-                        let mut p = p;
-                        stamp_reserved(&mut p, &reserved);
-                        if let Err(e) = udp.send(&p).await {
+                        stamp_reserved(p, &reserved);
+                        if let Err(e) = udp.send(p).await {
                             tracing::warn!("wireguard: timer send: {e}");
                         }
                     }
@@ -298,6 +298,14 @@ async fn wire_task(
     }
 }
 
+/// wire loop 的共享 IO 上下文。
+struct WgIoCtx<'a> {
+    enc_buf: &'a mut [u8],
+    rx_tx: &'a mpsc::UnboundedSender<Vec<u8>>,
+    stack: &'a StackNudger,
+    reserved: &'a [u8; 3],
+}
+
 /// 处理 endpoint 来的一个 WG 包，冲完 decapsulate 队列（对齐 boringtun device
 /// 的 flush 模式：`WriteToNetwork` / 握手完成后继续 `decapsulate(None, &[])`）。
 async fn on_endpoint_packet(
@@ -305,10 +313,7 @@ async fn on_endpoint_packet(
     udp: &tokio::net::UdpSocket,
     endpoint: SocketAddr,
     datagram: &[u8],
-    enc_buf: &mut [u8],
-    rx_tx: &mpsc::UnboundedSender<Vec<u8>>,
-    stack: &StackNudger,
-    reserved: &[u8; 3],
+    io: WgIoCtx<'_>,
 ) -> Result<()> {
     use boringtun::noise::TunnResult;
     // WARP 端点回包在 WireGuard 头的 bytes 1..4（标准规定必须为 0）里携带
@@ -319,7 +324,7 @@ async fn on_endpoint_packet(
     if cleaned.len() >= 4 {
         cleaned[1..4].fill(0);
     }
-    let mut result = tunn.decapsulate(Some(endpoint.ip()), &cleaned, enc_buf);
+    let mut result = tunn.decapsulate(Some(endpoint.ip()), &cleaned, io.enc_buf);
     loop {
         match result {
             TunnResult::Done => break,
@@ -329,25 +334,24 @@ async fn on_endpoint_packet(
             }
             TunnResult::WriteToNetwork(p) => {
                 // 握手响应 / cookie reply / 重传包：回发 endpoint。
-                let mut p = p;
-                stamp_reserved(&mut p, reserved);
-                udp.send(&p).await?;
-                result = tunn.decapsulate(None, &[], enc_buf);
+                stamp_reserved(p, io.reserved);
+                udp.send(p).await?;
+                result = tunn.decapsulate(None, &[], io.enc_buf);
             }
             TunnResult::WriteToTunnelV4(p, _src) => {
                 // 隧道内明文 IPv4 包 → 注入 smoltcp 栈。
-                if rx_tx.send(p.to_vec()).is_err() {
+                if io.rx_tx.send(p.to_vec()).is_err() {
                     bail!("wg stack closed");
                 }
-                stack.nudge();
-                result = tunn.decapsulate(None, &[], enc_buf);
+                io.stack.nudge();
+                result = tunn.decapsulate(None, &[], io.enc_buf);
             }
             TunnResult::WriteToTunnelV6(p, _src) => {
-                if rx_tx.send(p.to_vec()).is_err() {
+                if io.rx_tx.send(p.to_vec()).is_err() {
                     bail!("wg stack closed");
                 }
-                stack.nudge();
-                result = tunn.decapsulate(None, &[], enc_buf);
+                io.stack.nudge();
+                result = tunn.decapsulate(None, &[], io.enc_buf);
             }
         }
     }
@@ -366,9 +370,8 @@ async fn encapsulate_send(
     match tunn.encapsulate(pkt, enc_buf) {
         TunnResult::Done => Ok(()),
         TunnResult::WriteToNetwork(p) => {
-            let mut p = p;
-            stamp_reserved(&mut p, reserved);
-            udp.send(&p).await?;
+            stamp_reserved(p, reserved);
+            udp.send(p).await?;
             Ok(())
         }
         TunnResult::Err(e) => bail!("wg encapsulate: {e:?}"),

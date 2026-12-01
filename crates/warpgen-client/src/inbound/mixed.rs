@@ -1,6 +1,6 @@
 //! mixed 入站：自动探测 HTTP CONNECT + SOCKS4/4a/5（TCP + SOCKS5 UDP ASSOCIATE）。
 
-use super::{resolve_or_ip, Ctx};
+use super::{decide_and_resolve, peek_sniff_tcp, Ctx};
 use crate::outbound::{relay, UdpSession};
 use crate::Policy;
 use anyhow::{bail, Context, Result};
@@ -132,6 +132,7 @@ async fn serve_connect(
         tracing::debug!("mixed TCP block {} ({:?})", host, domain);
         return Ok(());
     }
+    let dest = dest.expect("non-block decision always carries dest");
     let remote = ctx
         .manager
         .dial_tcp(policy, dest, domain.as_deref())
@@ -140,48 +141,29 @@ async fn serve_connect(
     Ok(())
 }
 
-/// 无流可嗅探场景（UDP ASSOCIATE / HTTP absolute-URI）的决策。
-async fn decide_plain(
-    ctx: &Ctx,
-    host: &str,
-    port: u16,
-    dest_ip: Option<IpAddr>,
-) -> Result<(Policy, SocketAddr, Option<String>)> {
-    let dest = resolve_or_ip(&ctx.dns, host, port, dest_ip).await?;
-    let is_ip = dest_ip.is_some()
-        || host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_ok();
-    let domain = (!is_ip).then(|| host.to_string());
-    let policy = ctx
-        .router
-        .decide(domain.as_deref(), dest.ip().to_canonical())
-        .await;
-    Ok((policy, dest, domain))
-}
-
-/// 统一决策：域名规则 → 解析 → IP 目标时嗅探 SNI/host → IP 规则 → MATCH/默认。
+/// 统一决策：IP 目标先嗅探 SNI/host 再走 IP 规则；域名目标由
+/// [`decide_and_resolve`] 按出站绑定的 DNS 解析。
 async fn decide_with_sniff(
     ctx: &Ctx,
     stream: &mut TcpStream,
     host: &str,
     port: u16,
     dest_ip: Option<IpAddr>,
-) -> Result<(Policy, SocketAddr, Option<String>)> {
-    let dest = resolve_or_ip(&ctx.dns, host, port, dest_ip).await?;
-    let is_ip = dest_ip.is_some()
-        || host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_ok();
-    let mut domain = (!is_ip).then(|| host.to_string());
-    if domain.is_none() {
-        // IP 直连目标：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
-        if let Some(sniffed) = super::peek_sniff_tcp(stream, ctx.sniff).await {
-            tracing::debug!("sniff {} -> {sniffed}", dest);
-            domain = Some(sniffed);
-        }
+) -> Result<(Policy, Option<SocketAddr>, Option<String>)> {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    let ip = match dest_ip.or_else(|| h.parse::<IpAddr>().ok()) {
+        Some(ip) => ip,
+        None => return decide_and_resolve(ctx, host, port, None).await,
+    };
+    // IP 直连目标：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
+    let mut domain = None;
+    if let Some(sniffed) = peek_sniff_tcp(stream, ctx.sniff).await {
+        tracing::debug!("sniff {} -> {sniffed}", ip);
+        domain = Some(sniffed);
     }
-    let policy = ctx
-        .router
-        .decide(domain.as_deref(), dest.ip().to_canonical())
-        .await;
-    Ok((policy, dest, domain))
+    let policy = ctx.router.decide(domain.as_deref(), ip.to_canonical()).await;
+    let dest = SocketAddr::new(ip, port);
+    Ok((policy, (policy != Policy::Block).then_some(dest), domain))
 }
 
 // ── SOCKS5 UDP ASSOCIATE ─────────────────────────────────────────────────────
@@ -222,12 +204,14 @@ async fn socks5_udp_relay(udp: Arc<UdpSocket>, ctx: Ctx) -> Result<()> {
             _ => continue,
         };
         let payload = buf[hdr_len..n].to_vec();
-        let Ok((policy, dest, _)) = decide_plain(&ctx, &dst_host, dst_port, dst_ip).await else {
+        let Ok((policy, dest, _)) = decide_and_resolve(&ctx, &dst_host, dst_port, dst_ip).await
+        else {
             continue;
         };
         if policy == Policy::Block {
             continue;
         }
+        let dest = dest.expect("non-block decision always carries dest");
 
         let sess = {
             let mut map = sessions.lock().await;
@@ -438,13 +422,14 @@ async fn handle_http(stream: TcpStream, ctx: Ctx) -> Result<()> {
             (host.clone(), 80)
         };
 
-        let (policy, dest, _) = decide_plain(&ctx, &h, port, None).await?;
+        let (policy, dest, _) = decide_and_resolve(&ctx, &h, port, None).await?;
         if policy == Policy::Block {
             stream
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 .await?;
             return Ok(());
         }
+        let dest = dest.expect("non-block decision always carries dest");
         let mut remote = ctx.manager.dial_tcp(policy, dest, Some(&h)).await?;
 
         let path = if let Some(rest) = url.strip_prefix("http://") {

@@ -23,7 +23,6 @@ use ipnet::IpNet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 #[derive(Clone)]
 enum Rule {
@@ -32,7 +31,7 @@ enum Rule {
     DomainKeyword { keyword: String, policy: Policy },
     IpCidr { net: IpNet, policy: Policy },
     /// frsp 规则集（域名 + IP + 端口一体匹配）。
-    RuleSet { rs: Arc<frsp::RuleSet>, policy: Policy },
+    Frsp { rs: Arc<frsp::RuleSet>, policy: Policy },
     /// MATCH 兜底；解析期单独抽出。
     Match(Policy),
 }
@@ -40,7 +39,7 @@ enum Rule {
 pub struct Router {
     rules: Vec<Rule>,
     fallback: Option<Policy>,
-    default: RwLock<Policy>,
+    default: Policy,
 }
 
 impl Router {
@@ -64,16 +63,13 @@ impl Router {
         Ok(Self {
             rules: parsed,
             fallback,
-            default: RwLock::new(default),
+            default,
         })
     }
 
-    pub fn default_policy(&self) -> &RwLock<Policy> {
-        &self.default
-    }
-
-    pub async fn set_default(&self, policy: Policy) {
-        *self.default.write().await = policy;
+    /// 默认出站（规则未命中且无 MATCH 时的兜底）。
+    pub fn default(&self) -> Policy {
+        self.default
     }
 
     /// 域名规则匹配。
@@ -86,7 +82,7 @@ impl Router {
                     (h == *suffix || h.ends_with(&format!(".{suffix}"))).then_some(*policy)
                 }
                 Rule::DomainKeyword { keyword, policy } => h.contains(keyword).then_some(*policy),
-                Rule::RuleSet { rs, policy } => rs
+                Rule::Frsp { rs, policy } => rs
                     .has_domain_matchers()
                     .then(|| rs.matches(&frsp::MatchTarget::Domain(&h)).then_some(*policy))
                     .flatten(),
@@ -104,7 +100,7 @@ impl Router {
         for rule in &self.rules {
             let policy = match rule {
                 Rule::IpCidr { net, policy } => net.contains(&ip).then_some(*policy),
-                Rule::RuleSet { rs, policy } => rs
+                Rule::Frsp { rs, policy } => rs
                     .has_ip_matchers()
                     .then(|| rs.matches(&frsp::MatchTarget::Ip(ip)).then_some(*policy))
                     .flatten(),
@@ -127,7 +123,7 @@ impl Router {
         if let Some(p) = self.decide_ip(dest_ip).await {
             return p;
         }
-        self.fallback.unwrap_or(*self.default.read().await)
+        self.fallback.unwrap_or(self.default)
     }
 }
 
@@ -187,7 +183,7 @@ fn parse_rule(raw: &str, base_dir: Option<&Path>) -> Result<Rule> {
             };
             let rs = Arc::new(load_ruleset(&path).with_context(|| format!("load ruleset `{}`", path.display()))?);
             tracing::info!("ruleset `{}` loaded ({} rules)", path.display(), rs.rule_count());
-            Ok(Rule::RuleSet { rs, policy })
+            Ok(Rule::Frsp { rs, policy })
         }
         "MATCH" => Ok(Rule::Match(policy)),
         other => bail!("unknown rule type `{other}`"),
@@ -260,9 +256,9 @@ mod tests {
     async fn frsp_ruleset_domain_and_ip() {
         let rs = rs_from_text("domain-suffix: google.com\nip-cidr: 10.0.0.0/8\nport: 443\n");
         let router = Router {
-            rules: vec![Rule::RuleSet { rs, policy: Policy::Direct }],
+            rules: vec![Rule::Frsp { rs, policy: Policy::Direct }],
             fallback: None,
-            default: RwLock::new(Policy::Warp),
+            default: Policy::Warp,
         };
         assert_eq!(router.decide(Some("www.google.com"), "8.8.8.8".parse().unwrap()).await, Policy::Direct);
         assert_eq!(router.decide(Some("example.com"), "10.1.2.3".parse().unwrap()).await, Policy::Direct);

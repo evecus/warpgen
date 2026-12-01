@@ -23,18 +23,18 @@ deploy/                 Caddyfile 与 docker-compose
 面板「隧道」区域基于已生成的配置一键启停，所有参数（mixed/tproxy 监听、默认出站、分流规则、DNS 上游、DNS 劫持、协议嗅探）都在网页表单里配置并存入数据库，启动时统一从库读取，**不依赖任何外部配置文件**。
 
 - **入站**：mixed（HTTP CONNECT + SOCKS4/4a/5 + SOCKS5 UDP ASSOCIATE）；Linux tproxy（TCP `SO_ORIGINAL_DST`，UDP `IP_RECVORIGDSTADDR` + raw socket 伪造回源，需 `CAP_NET_ADMIN`/`CAP_NET_RAW` 并配合 iptables TPROXY 规则）
-- **出站**：warp（warpgen-wg 隧道，协议参数对齐 wireguard-go：MTU 1420 / keepalive 25s）与 direct 直连，默认策略面板可运行时切换
+- **出站**：warp（warpgen-wg 隧道，协议参数对齐 wireguard-go：MTU 1420 / keepalive 25s）与 direct 直连；默认出站在面板里选择
+- **自启动恢复**：隧道启动参数随启动写库（`settings.tunnel_last_config_id` / `tunnel_last_server`），手动停止时清除；进程重启（含 systemd/docker 自启动）后自动按上次配置拉起隧道，失败只记日志不阻塞面板
 - **路由**：`DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `IP-CIDR6` / `RULE-SET,<file>,<policy>` / `MATCH`；规则集用 [frsp](https://crates.io/crates/frsp)（与 ant 二进制规则集同源，FST 索引 `.frs`，也支持文本 / mihomo YAML / sing-box JSON 自动探测）
 - **嗅探**：TLS ClientHello SNI、HTTP Host、QUIC Initial SNI（IP 直连目标参与分流）
-- **DNS**：UDP 上游 + 缓存（上游全挂回落系统解析）、可选 53 端口劫持转发
+- **DNS（与出站绑定）**：直连出站的域名用「直连 DNS」解析（本地 socket 发查询）；warp 出站的域名用「代理 DNS」解析（查询经 WARP 隧道发出）；block 出站的域名在 53 劫持下返回空 NOERROR（`rcode://success` 语义）；上游全挂回落系统解析，53 劫持按路由规则选上游转发
 
 Web API 新增：
 
 ```text
-POST /api/tunnel/start    { config_id }   # 客户端参数从 /api/settings 读取
-POST /api/tunnel/stop
+POST /api/tunnel/start    { config_id, server? }   # 客户端参数从 /api/settings 读取；成功即记录自启动恢复点
+POST /api/tunnel/stop                              # 同时清除自启动恢复点
 GET  /api/tunnel/status
-POST /api/tunnel/policy   { policy: warp|direct|block }   # 运行时切换默认出站
 ```
 
 生成结果示例（保存在数据库，可在网页查看/下载）：

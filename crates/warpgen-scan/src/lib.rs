@@ -258,7 +258,7 @@ async fn probe_once(
     wait: Duration,
 ) -> Result<Option<Duration>, std::io::Error> {
     let packet = build_initiation(identity)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let started = std::time::Instant::now();
     socket.send(&packet).await?;
     let mut buf = [0u8; MESSAGE_RESPONSE_SIZE + 64];

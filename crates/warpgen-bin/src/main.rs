@@ -45,7 +45,10 @@ struct RuntimeSettings {
     tunnel_tproxy_bind: String,
     tunnel_outbound: String,
     tunnel_rules: Vec<String>,
-    tunnel_dns_servers: Vec<String>,
+    /// 直连出站（direct）域名的 DNS 上游。
+    tunnel_dns_direct: Vec<String>,
+    /// 代理出站（warp）域名的 DNS 上游（查询经 WARP 隧道发出）。
+    tunnel_dns_warp: Vec<String>,
     tunnel_dns_hijack_bind: String,
     tunnel_sniff: bool,
 }
@@ -65,7 +68,8 @@ impl Default for RuntimeSettings {
             tunnel_tproxy_bind: String::new(),
             tunnel_outbound: "warp".into(),
             tunnel_rules: Vec::new(),
-            tunnel_dns_servers: Vec::new(),
+            tunnel_dns_direct: Vec::new(),
+            tunnel_dns_warp: Vec::new(),
             tunnel_dns_hijack_bind: String::new(),
             tunnel_sniff: true,
         }
@@ -84,20 +88,11 @@ struct AppState {
 }
 
 /// 运行中的隧道（warpgen-client 句柄）+ 展示信息。
+#[derive(Default)]
 struct TunnelState {
     handle: Option<warpgen_client::ClientHandle>,
     config_name: Option<String>,
     started_at: Option<String>,
-}
-
-impl Default for TunnelState {
-    fn default() -> Self {
-        Self {
-            handle: None,
-            config_name: None,
-            started_at: None,
-        }
-    }
 }
 
 fn now_str() -> String {
@@ -207,9 +202,13 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<RuntimeSettings> {
             "tunnel_rules" => {
                 settings.tunnel_rules = serde_json::from_str(&value).unwrap_or(settings.tunnel_rules)
             }
-            "tunnel_dns_servers" => {
-                settings.tunnel_dns_servers =
-                    serde_json::from_str(&value).unwrap_or(settings.tunnel_dns_servers)
+            "tunnel_dns_direct" => {
+                settings.tunnel_dns_direct =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_dns_direct)
+            }
+            "tunnel_dns_warp" => {
+                settings.tunnel_dns_warp =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_dns_warp)
             }
             "tunnel_dns_hijack_bind" => {
                 settings.tunnel_dns_hijack_bind =
@@ -249,8 +248,12 @@ async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow:
         ),
         ("tunnel_rules", serde_json::to_string(&settings.tunnel_rules)?),
         (
-            "tunnel_dns_servers",
-            serde_json::to_string(&settings.tunnel_dns_servers)?,
+            "tunnel_dns_direct",
+            serde_json::to_string(&settings.tunnel_dns_direct)?,
+        ),
+        (
+            "tunnel_dns_warp",
+            serde_json::to_string(&settings.tunnel_dns_warp)?,
         ),
         (
             "tunnel_dns_hijack_bind",
@@ -774,7 +777,8 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "tunnel_tproxy_bind": settings.tunnel_tproxy_bind,
         "tunnel_outbound": settings.tunnel_outbound,
         "tunnel_rules": settings.tunnel_rules,
-        "tunnel_dns_servers": settings.tunnel_dns_servers,
+        "tunnel_dns_direct": settings.tunnel_dns_direct,
+        "tunnel_dns_warp": settings.tunnel_dns_warp,
         "tunnel_dns_hijack_bind": settings.tunnel_dns_hijack_bind,
         "tunnel_sniff": settings.tunnel_sniff,
     }))
@@ -785,7 +789,7 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(body): Json<RuntimeSettings>,
 ) -> Response {
-    if body.scan_ports.iter().any(|p| *p == 0) {
+    if body.scan_ports.contains(&0) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid port"}))).into_response();
     }
     let mut settings = state.settings.write().await;
@@ -806,16 +810,61 @@ struct TunnelStartRequest {
     server: Option<String>,
 }
 
-async fn tunnel_start(
-    State(state): State<AppState>,
-    Json(body): Json<TunnelStartRequest>,
-) -> Response {
+/// 「上次运行的隧道」持久化：进程重启（含 systemd 自启动）后据此自动恢复。
+/// 写在 settings 表（tunnel_last_config_id / tunnel_last_server），
+/// 启动隧道时落库，手动停止时清除。
+async fn save_tunnel_last(pool: &SqlitePool, config_id: i64, server: Option<&str>) -> anyhow::Result<()> {
+    for (key, value) in [
+        ("tunnel_last_config_id", config_id.to_string()),
+        ("tunnel_last_server", server.unwrap_or("").to_string()),
+    ] {
+        sqlx::query(
+            "INSERT INTO settings(key, value) VALUES(?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn clear_tunnel_last(pool: &SqlitePool) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM settings WHERE key IN ('tunnel_last_config_id', 'tunnel_last_server')")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn load_tunnel_last(pool: &SqlitePool) -> anyhow::Result<Option<(i64, Option<String>)>> {
+    let id: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'tunnel_last_config_id'")
+            .fetch_optional(pool)
+            .await?;
+    let Some(config_id) = id.and_then(|v| v.parse::<i64>().ok()) else {
+        return Ok(None);
+    };
+    let server: Option<String> =
+        sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'tunnel_last_server'")
+            .fetch_optional(pool)
+            .await?
+            .filter(|s| !s.is_empty());
+    Ok(Some((config_id, server)))
+}
+
+/// 启动隧道的共享实现：面板 API 与进程启动时的自动恢复共用。
+async fn start_tunnel_core(
+    state: &AppState,
+    config_id: i64,
+    server: Option<String>,
+) -> Result<(), (StatusCode, String)> {
     let mut st = state.tunnel.write().await;
     if st.handle.is_some() {
-        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "tunnel already running"}))).into_response();
+        return Err((StatusCode::CONFLICT, "tunnel already running".to_string()));
     }
     let row = sqlx::query("SELECT name, singbox_json FROM configs WHERE id = ?")
-        .bind(body.config_id)
+        .bind(config_id)
         .fetch_optional(&state.pool)
         .await
         .ok()
@@ -824,17 +873,13 @@ async fn tunnel_start(
         r.try_get::<String, _>("name").unwrap_or_default(),
         r.try_get::<String, _>("singbox_json").unwrap_or_default(),
     )) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "config not found"}))).into_response();
+        return Err((StatusCode::NOT_FOUND, "config not found".to_string()));
     };
-    let mut warp: serde_json::Value = match serde_json::from_str(&singbox_json) {
-        Ok(v) => v,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("bad config: {e}")}))).into_response();
-        }
-    };
+    let mut warp: serde_json::Value = serde_json::from_str(&singbox_json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad config: {e}")))?;
 
     // 若选了扫描端点，覆盖 WARP 配置的 server/server_port（保留私钥与 reserved 不变）。
-    if let Some(server) = body.server.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(server) = server.as_deref().filter(|s| !s.is_empty()) {
         let (host, port) = warpgen_core::split_endpoint(server);
         if let Some(obj) = warp.as_object_mut() {
             obj.insert("server".to_string(), serde_json::json!(host));
@@ -849,7 +894,8 @@ async fn tunnel_start(
         tproxy_bind: Some(settings.tunnel_tproxy_bind.clone()).filter(|s| !s.is_empty()),
         outbound: Some(settings.tunnel_outbound.clone()),
         rules: settings.tunnel_rules.clone(),
-        dns_servers: settings.tunnel_dns_servers.clone(),
+        dns_direct: settings.tunnel_dns_direct.clone(),
+        dns_warp: settings.tunnel_dns_warp.clone(),
         dns_hijack_bind: Some(settings.tunnel_dns_hijack_bind.clone()).filter(|s| !s.is_empty()),
         sniff: settings.tunnel_sniff,
         base_dir: None,
@@ -860,11 +906,23 @@ async fn tunnel_start(
             st.handle = Some(handle);
             st.config_name = Some(name);
             st.started_at = Some(now_str());
-            Json(serde_json::json!({"ok": true})).into_response()
+            // 记录「上次运行的隧道」，供进程重启后自动恢复。
+            save_tunnel_last(&state.pool, config_id, server.as_deref())
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(())
         }
-        Err(e) => {
-            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response()
-        }
+        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+async fn tunnel_start(
+    State(state): State<AppState>,
+    Json(body): Json<TunnelStartRequest>,
+) -> Response {
+    match start_tunnel_core(&state, body.config_id, body.server).await {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({"error": msg}))).into_response(),
     }
 }
 
@@ -875,13 +933,15 @@ async fn tunnel_stop(State(state): State<AppState>) -> Response {
     }
     st.config_name = None;
     st.started_at = None;
+    // 手动停止后不再自动恢复。
+    let _ = clear_tunnel_last(&state.pool).await;
     Json(serde_json::json!({"ok": true})).into_response()
 }
 
 async fn tunnel_status(State(state): State<AppState>) -> Response {
     let st = state.tunnel.read().await;
     let policy = match &st.handle {
-        Some(h) => h.default_policy().await.as_str().to_string(),
+        Some(h) => h.default_policy().as_str().to_string(),
         None => state.settings.read().await.tunnel_outbound.clone(),
     };
     Json(serde_json::json!({
@@ -893,35 +953,6 @@ async fn tunnel_status(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-#[derive(Debug, Deserialize)]
-struct TunnelPolicyRequest {
-    policy: String,
-}
-
-/// 运行时切换默认出站策略（不影响已建立的连接）。
-async fn tunnel_policy(
-    State(state): State<AppState>,
-    Json(body): Json<TunnelPolicyRequest>,
-) -> Response {
-    let Some(policy) = warpgen_client::Policy::parse(&body.policy) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "unknown policy"}))).into_response();
-    };
-    let st = state.tunnel.write().await;
-    match &st.handle {
-        Some(h) => {
-            h.set_default_policy(policy).await;
-            Json(serde_json::json!({"ok": true, "policy": policy.as_str()})).into_response()
-        }
-        None => {
-            // 未运行时只更新偏好设置。
-            let mut settings = state.settings.write().await;
-            settings.tunnel_outbound = policy.as_str().to_string();
-            let _ = save_settings(&state.pool, &settings).await;
-            Json(serde_json::json!({"ok": true, "policy": policy.as_str(), "note": "saved as preference"})).into_response()
-        }
-    }
-}
-
 /// 面板 HTML 直接编译进二进制，运行期不依赖任何外部静态目录。
 async fn index_html() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("../static/index.html"))
@@ -930,7 +961,9 @@ async fn index_html() -> axum::response::Html<&'static str> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warpgen_bin=info".into()))
+        // 注意：bin crate 编译产物名为 `warpgen`，tracing target 也是 `warpgen`，
+        // 默认过滤器必须与之匹配，否则 info 日志会被全部吞掉。
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warpgen=info".into()))
         .with(tracing_subscriber::fmt::layer())
         .init();
 
@@ -958,6 +991,23 @@ async fn main() -> anyhow::Result<()> {
         auth_required,
     };
 
+    // 自启动恢复：上次退出时隧道在运行 → 进程重启后（含 systemd enable 自启动）
+    // 自动按上次配置拉起隧道；失败只打日志，不阻塞面板。
+    {
+        let resume_state = state.clone();
+        tokio::spawn(async move {
+            let last = load_tunnel_last(&resume_state.pool).await.ok().flatten();
+            let Some((config_id, server)) = last else {
+                return;
+            };
+            tracing::info!("auto-resume: restarting tunnel with config #{config_id}");
+            match start_tunnel_core(&resume_state, config_id, server).await {
+                Ok(()) => tracing::info!("tunnel auto-resumed"),
+                Err((_, msg)) => tracing::warn!("tunnel auto-resume failed: {msg}"),
+            }
+        });
+    }
+
     let protected = Router::new()
         .route("/api/generate", post(generate))
         .route("/api/configs", get(list_configs))
@@ -969,7 +1019,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tunnel/start", post(tunnel_start))
         .route("/api/tunnel/stop", post(tunnel_stop))
         .route("/api/tunnel/status", get(tunnel_status))
-        .route("/api/tunnel/policy", post(tunnel_policy))
         .route("/api/events", get(events))
         .route("/api/logout", post(logout))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));

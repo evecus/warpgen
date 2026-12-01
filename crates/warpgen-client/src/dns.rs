@@ -2,7 +2,14 @@
 //!
 //! 仅支持 UDP 明文上游（`1.1.1.1` / `8.8.8.8:53` 形式），够 tproxy/mixed
 //! 场景使用；DoT/DoH 不在本 crate 范围。
+//!
+//! 上游与出站绑定：
+//! - 直连出站的域名 → 直连 DNS（本地 socket 发查询）；
+//! - warp 出站的域名 → 代理 DNS（查询经 WARP 隧道发出）；
+//! - block 出站的域名（53 劫持收到查询时）→ 返回空 NOERROR 响应（`rcode://success` 语义）。
 
+use crate::outbound::OutboundDialer;
+use crate::Policy;
 use anyhow::{Context, Result};
 use rand::Rng;
 use std::collections::HashMap;
@@ -17,43 +24,41 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const CACHE_TTL: Duration = Duration::from_secs(120);
 const CACHE_MAX: usize = 1024;
 
-/// 精简 DNS 解析器：UDP 上游轮询 + TTL 缓存。
+/// 精简 DNS 解析器：UDP 上游轮询 + TTL 缓存。可选经某个出站（如 WARP 隧道）发查询。
 pub struct DnsResolver {
     servers: Vec<SocketAddr>,
     cache: Mutex<HashMap<String, (IpAddr, Instant)>>,
+    /// Some(dialer) 时所有查询经该出站发出（如 WARP 隧道）；None 时本地 socket 直发。
+    via: Option<Arc<dyn OutboundDialer>>,
 }
 
 impl DnsResolver {
     /// `servers` 形如 `1.1.1.1` / `2606:4700:4700::1111` / `8.8.8.8:53`，缺省端口 53。
     /// 为空时使用系统解析器（tokio lookup_host）。
     pub fn new(servers: &[String]) -> Self {
-        let mut parsed = Vec::new();
-        for s in servers {
-            let s = s.trim();
-            if s.is_empty() {
-                continue;
-            }
-            let addr = if let Ok(ip) = s.parse::<IpAddr>() {
-                SocketAddr::new(ip, 53)
-            } else if let Ok(a) = s.parse::<SocketAddr>() {
-                a
-            } else if let Some((h, p)) = s.rsplit_once(':') {
-                if let (Ok(ip), Ok(port)) = (h.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>(), p.parse::<u16>()) {
-                    SocketAddr::new(ip, port)
-                } else {
-                    tracing::warn!("dns: skip bad upstream `{s}`");
-                    continue;
-                }
-            } else {
-                tracing::warn!("dns: skip bad upstream `{s}`");
-                continue;
-            };
-            parsed.push(addr);
-        }
         Self {
-            servers: parsed,
+            servers: parse_servers(servers),
             cache: Mutex::new(HashMap::new()),
+            via: None,
         }
+    }
+
+    /// 同 [`DnsResolver::new`]，但查询经指定出站发出（代理 DNS 走 WARP 隧道）。
+    pub fn new_via(servers: &[String], dialer: Arc<dyn OutboundDialer>) -> Self {
+        Self {
+            servers: parse_servers(servers),
+            cache: Mutex::new(HashMap::new()),
+            via: Some(dialer),
+        }
+    }
+
+    /// 已配置的上游地址（53 劫持转发用）。
+    pub fn servers(&self) -> &[SocketAddr] {
+        &self.servers
+    }
+
+    fn is_empty_upstream(&self) -> bool {
+        self.servers.is_empty()
     }
 
     /// 解析域名 → 首个可用地址。IP 字面量直过；无上游时走系统解析。
@@ -107,7 +112,11 @@ impl DnsResolver {
         // 先 A 后 AAAA（地址族均衡交给调用方；v4 优先保证可达性）。
         for qtype in [1u16, 28] {
             for server in &self.servers {
-                match query_once(*server, host, qtype).await {
+                let result = match &self.via {
+                    Some(dialer) => query_via_once(dialer, *server, host, qtype).await,
+                    None => query_once(*server, host, qtype).await,
+                };
+                match result {
                     Ok(Some(ip)) => return Some(ip),
                     Ok(None) => continue,
                     Err(e) => tracing::debug!("dns query {host} @{server} type={qtype}: {e:#}"),
@@ -116,6 +125,33 @@ impl DnsResolver {
         }
         None
     }
+}
+
+fn parse_servers(servers: &[String]) -> Vec<SocketAddr> {
+    let mut parsed = Vec::new();
+    for s in servers {
+        let s = s.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let addr = if let Ok(ip) = s.parse::<IpAddr>() {
+            SocketAddr::new(ip, 53)
+        } else if let Ok(a) = s.parse::<SocketAddr>() {
+            a
+        } else if let Some((h, p)) = s.rsplit_once(':') {
+            if let (Ok(ip), Ok(port)) = (h.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>(), p.parse::<u16>()) {
+                SocketAddr::new(ip, port)
+            } else {
+                tracing::warn!("dns: skip bad upstream `{s}`");
+                continue;
+            }
+        } else {
+            tracing::warn!("dns: skip bad upstream `{s}`");
+            continue;
+        };
+        parsed.push(addr);
+    }
+    parsed
 }
 
 // ── 报文构造 / 解析（最小实现）───────────────────────────────────────────────
@@ -208,6 +244,45 @@ fn skip_name(msg: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
+/// 从查询报文里抽第一个 question 的域名字符串（供劫持路由决策）。
+fn parse_question_host(msg: &[u8]) -> Option<String> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut i = 12usize;
+    let mut labels = Vec::new();
+    loop {
+        let len = *msg.get(i)? as usize;
+        if len & 0xC0 == 0xC0 {
+            break; // 压缩指针：域名到此为止（正常查询不该出现）。
+        }
+        if len == 0 {
+            break;
+        }
+        if len > 63 {
+            return None;
+        }
+        let s = msg.get(i + 1..i + 1 + len)?;
+        labels.push(String::from_utf8_lossy(s).to_string());
+        i += 1 + len;
+    }
+    (!labels.is_empty()).then(|| labels.join("."))
+}
+
+/// `rcode://success` 语义：复制原查询，置 QR + RA，RCODE=0，答案段为空。
+fn build_empty_success(query: &[u8]) -> Vec<u8> {
+    let mut out = query.to_vec();
+    if out.len() >= 4 {
+        out[2] |= 0x80; // QR = response
+        out[3] = (out[3] & 0x7F) | 0x80; // RA = 1，RCODE 保持 0
+    }
+    out
+}
+
 async fn query_once(server: SocketAddr, host: &str, qtype: u16) -> Result<Option<IpAddr>> {
     let query = build_query(host, qtype)?;
     let bind = if server.is_ipv4() {
@@ -225,23 +300,49 @@ async fn query_once(server: SocketAddr, host: &str, qtype: u16) -> Result<Option
     Ok(parse_answer(&buf[..n], qtype))
 }
 
+/// 经出站（如 WARP 隧道）向上游发一次查询。每个查询新建一个 UDP 会话。
+async fn query_via_once(
+    dialer: &Arc<dyn OutboundDialer>,
+    server: SocketAddr,
+    host: &str,
+    qtype: u16,
+) -> Result<Option<IpAddr>> {
+    let query = build_query(host, qtype)?;
+    let sess = dialer.dial_udp(None).await?;
+    sess.send_to(&query, server, None).await?;
+    let (resp, _) = timeout(QUERY_TIMEOUT, sess.recv_from())
+        .await
+        .context("dns udp timeout")??;
+    Ok(parse_answer(&resp, qtype))
+}
+
 // ── 53 端口劫持转发 ──────────────────────────────────────────────────────────
 
-/// UDP DNS 转发：收到原始查询原样发上游，把响应原样回给客户端。
-///（不解包重建，保真 EDNS；上游按 `dns_servers`，为空时用系统解析无法转发，
-/// 因此无上游时直接报错。）
+/// 53 劫持依赖：上游与路由绑定。收到查询后按域名路由决策选路径：
+/// direct → 直连 DNS；warp → 代理 DNS（优先经 WARP 隧道发查询）；
+/// block → 返回空 NOERROR 响应（`rcode://success` 语义）。
+pub struct DnsHijackDeps {
+    pub router: Arc<crate::router::Router>,
+    pub direct: Arc<DnsResolver>,
+    pub warp: Arc<DnsResolver>,
+    /// warp 上游查询的出站（经 WARP 隧道发查询）；None 时 warp 上游也走本地 socket。
+    pub warp_dialer: Option<Arc<dyn OutboundDialer>>,
+}
+
+/// UDP DNS 劫持：按路由决策转发原始查询（不解包重建，保真 EDNS）。
 pub async fn run_hijack_udp(
     bind: SocketAddr,
-    resolver: Arc<DnsResolver>,
+    deps: DnsHijackDeps,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    if resolver.servers.is_empty() {
-        anyhow::bail!("dns hijack requires dns_servers");
+    if deps.direct.is_empty_upstream() && deps.warp.is_empty_upstream() {
+        anyhow::bail!("dns hijack requires at least one dns upstream (direct or warp)");
     }
     let sock = tokio::net::UdpSocket::bind(bind).await?;
     let sock = Arc::new(sock);
     tracing::info!("dns hijack udp listening on {bind}");
 
+    let default = deps.router.default();
     let mut buf = vec![0u8; 65535];
     loop {
         tokio::select! {
@@ -257,15 +358,27 @@ pub async fn run_hijack_udp(
                 };
                 let payload = buf[..n].to_vec();
                 let sock2 = sock.clone();
-                let resolver2 = resolver.clone();
+                let deps2 = DnsHijackDeps {
+                    router: deps.router.clone(),
+                    direct: deps.direct.clone(),
+                    warp: deps.warp.clone(),
+                    warp_dialer: deps.warp_dialer.clone(),
+                };
                 tokio::spawn(async move {
-                    let mut reply = None;
-                    for server in &resolver2.servers {
-                        if let Ok(resp) = forward_once(*server, &payload).await {
-                            reply = Some(resp);
-                            break;
-                        }
-                    }
+                    let host = parse_question_host(&payload);
+                    let policy = match &host {
+                        Some(h) => deps2.router.decide_domain(h).await.unwrap_or(default),
+                        None => default,
+                    };
+                    let reply = match policy {
+                        // block 出站：空 NOERROR（RCODE=0，无记录）。
+                        Policy::Block => Some(build_empty_success(&payload)),
+                        Policy::Direct => forward_first(deps2.direct.servers(), &payload).await,
+                        Policy::Warp => match &deps2.warp_dialer {
+                            Some(dialer) => forward_via_first(dialer, deps2.warp.servers(), &payload).await,
+                            None => forward_first(deps2.warp.servers(), &payload).await,
+                        },
+                    };
                     if let Some(resp) = reply {
                         let _ = sock2.send_to(&resp, peer).await;
                     }
@@ -273,6 +386,36 @@ pub async fn run_hijack_udp(
             }
         }
     }
+}
+
+/// 依次尝试每个上游，取首个成功转发的响应。
+async fn forward_first(servers: &[SocketAddr], query: &[u8]) -> Option<Vec<u8>> {
+    for server in servers {
+        if let Ok(resp) = forward_once(*server, query).await {
+            return Some(resp);
+        }
+    }
+    None
+}
+
+/// 经出站依次尝试每个上游（代理 DNS 查询走 WARP 隧道）。
+async fn forward_via_first(
+    dialer: &Arc<dyn OutboundDialer>,
+    servers: &[SocketAddr],
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    for server in servers {
+        let attempt = async {
+            let sess = dialer.dial_udp(None).await?;
+            sess.send_to(query, *server, None).await?;
+            let (resp, _) = timeout(QUERY_TIMEOUT, sess.recv_from()).await??;
+            Ok::<Vec<u8>, anyhow::Error>(resp)
+        };
+        if let Ok(resp) = attempt.await {
+            return Some(resp);
+        }
+    }
+    None
 }
 
 async fn forward_once(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
@@ -302,6 +445,27 @@ mod tests {
         // name ends with 0, then type/class
         let tail = &q[q.len() - 4..];
         assert_eq!(tail, &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn question_host_extraction() {
+        let q = build_query("www.example.com", 1).unwrap();
+        assert_eq!(parse_question_host(&q).as_deref(), Some("www.example.com"));
+        let mut no_question = vec![0u8; 12];
+        no_question[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(parse_question_host(&no_question), None);
+    }
+
+    #[test]
+    fn empty_success_preserves_question_and_sets_qr() {
+        let q = build_query("ads.example.com", 1).unwrap();
+        let resp = build_empty_success(&q);
+        assert_eq!(resp.len(), q.len());
+        assert_ne!(resp[2] & 0x80, 0); // QR
+        assert_ne!(resp[3] & 0x80, 0); // RA
+        assert_eq!(resp[3] & 0x0F, 0); // RCODE = 0
+        assert_eq!(&resp[6..8], &[0, 0]); // ANCOUNT = 0
+        assert_eq!(parse_question_host(&resp).as_deref(), Some("ads.example.com"));
     }
 
     #[test]

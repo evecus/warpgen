@@ -11,6 +11,7 @@ pub use mixed::run_mixed;
 
 use crate::outbound::OutboundManager;
 use crate::router::Router;
+use crate::Policy;
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -36,12 +37,60 @@ pub async fn resolve_or_ip(
     Ok(SocketAddr::new(ip, port))
 }
 
+/// 出站和 DNS 上游绑定：direct → 直连 DNS；warp → 代理 DNS。
+pub fn dns_for(ctx: &Ctx, policy: Policy) -> &Arc<crate::dns::DnsResolver> {
+    match policy {
+        Policy::Direct => &ctx.dns_direct,
+        Policy::Warp | Policy::Block => &ctx.dns_warp,
+    }
+}
+
+/// 决策 + 解析一体：域名规则先定初步出站 → 用该出站绑定的 DNS 解析 →
+/// IP 规则 → MATCH / 默认策略。block 出站不解析、不建连。
+/// 返回 `(policy, dest, domain)`；block 时 `dest` 为 None。
+pub async fn decide_and_resolve(
+    ctx: &Ctx,
+    host: &str,
+    port: u16,
+    dest_ip: Option<IpAddr>,
+) -> Result<(Policy, Option<SocketAddr>, Option<String>)> {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    // IP 字面量 / 已知 IP 目标：无需 DNS。
+    if let Some(ip) = dest_ip.or_else(|| h.parse::<IpAddr>().ok()) {
+        let dest = SocketAddr::new(ip, port);
+        let policy = ctx.router.decide(None, ip.to_canonical()).await;
+        return Ok((policy, (policy != Policy::Block).then_some(dest), None));
+    }
+    // 域名目标：先用域名规则定初步出站，决定用哪个 DNS 上游。
+    let initial = ctx
+        .router
+        .decide_domain(h)
+        .await
+        .unwrap_or_else(|| ctx.router.default());
+    if initial == Policy::Block {
+        return Ok((Policy::Block, None, Some(h.to_string())));
+    }
+    let ip = dns_for(ctx, initial)
+        .resolve(h)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("resolve failed for {h}"))?;
+    let dest = SocketAddr::new(ip, port);
+    let policy = ctx.router.decide(Some(h), ip.to_canonical()).await;
+    if policy == Policy::Block {
+        return Ok((Policy::Block, None, Some(h.to_string())));
+    }
+    Ok((policy, Some(dest), Some(h.to_string())))
+}
+
 /// 入站共享上下文。
 #[derive(Clone)]
 pub struct Ctx {
     pub manager: Arc<OutboundManager>,
     pub router: Arc<Router>,
-    pub dns: Arc<crate::dns::DnsResolver>,
+    /// 直连出站（direct）域名的 DNS 上游。
+    pub dns_direct: Arc<crate::dns::DnsResolver>,
+    /// 代理出站（warp）域名的 DNS 上游（查询经 WARP 隧道发出）。
+    pub dns_warp: Arc<crate::dns::DnsResolver>,
     /// 协议嗅探开关（TLS SNI / HTTP Host / QUIC SNI）。
     pub sniff: bool,
 }

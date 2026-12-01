@@ -4,7 +4,8 @@
 //! - [`outbound`]：出站抽象（`OutboundDialer`）+ 全局管理器（warp / direct）
 //! - [`inbound`]：入站（mixed：HTTP CONNECT + SOCKS4/4a/5；tproxy：Linux 透明代理）
 //! - [`router`]：分流规则（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / MATCH）
-//! - [`dns`]：DNS 解析器（UDP 上游 + 缓存）与 53 端口劫持转发
+//! - [`dns`]：DNS 解析器（UDP 上游 + 缓存，按出站绑定 direct/warp 双上游）
+//!   与 53 端口劫持（按路由选上游；block 域名返回空 NOERROR）
 //!
 //! ```text
 //! mixed / tproxy 入站
@@ -75,9 +76,12 @@ pub struct ClientConfig {
     /// 分流规则，如 `"DOMAIN-SUFFIX,cn,direct"`、`"IP-CIDR,10.0.0.0/8,direct"`、`"MATCH,warp"`。
     #[serde(default)]
     pub rules: Vec<String>,
-    /// DNS 上游（UDP 53），如 `1.1.1.1`、`8.8.8.8:53`。
+    /// 直连 DNS 上游（UDP 53），direct 出站的域名用它解析，如 `223.5.5.5`。
     #[serde(default)]
-    pub dns_servers: Vec<String>,
+    pub dns_direct: Vec<String>,
+    /// 代理 DNS 上游（UDP 53），warp 出站的域名用它解析（查询经 WARP 隧道发出），如 `1.1.1.1`。
+    #[serde(default)]
+    pub dns_warp: Vec<String>,
     /// DNS 劫持监听（UDP），如 `127.0.0.1:5353`；tproxy 场景可配合 iptables 把 53 转进来。
     #[serde(default)]
     pub dns_hijack_bind: Option<String>,
@@ -111,13 +115,9 @@ impl ClientHandle {
         // manager 最后 drop：warpgen-wg 的栈 poll task / wire task 随 channel 关闭退出。
     }
 
-    /// 运行时切换默认出站策略（不影响规则命中的连接）。
-    pub async fn set_default_policy(&self, policy: Policy) {
-        self.router.set_default(policy).await;
-    }
-
-    pub async fn default_policy(&self) -> Policy {
-        *self.router.default_policy().read().await
+    /// 当前默认出站策略（规则未命中且无 MATCH 时生效）。
+    pub fn default_policy(&self) -> Policy {
+        self.router.default()
     }
 }
 
@@ -126,10 +126,8 @@ pub fn parse_bind(s: &str) -> Result<SocketAddr> {
     s.parse().with_context(|| format!("invalid bind address `{s}`"))
 }
 
-/// 启动客户端：DNS → 路由 → 出站 → 入站。
+/// 启动客户端：路由 → 出站 → DNS → 入站。
 pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
-    let dns = Arc::new(dns::DnsResolver::new(&config.dns_servers));
-
     let router = Arc::new(router::Router::new(
         &config.rules,
         config.base_dir.as_deref().map(PathBuf::from).as_deref(),
@@ -140,12 +138,20 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
             .unwrap_or(if config.warp.is_some() { Policy::Warp } else { Policy::Direct }),
     )?);
 
-    let manager = match &config.warp {
+    // warp 出站先建：manager 与代理 DNS 共用同一条隧道。
+    let warp_dialer: Option<Arc<dyn outbound::OutboundDialer>> = match &config.warp {
         Some(v) => {
             let wg_cfg = warpgen_wg::WgConfig::from_singbox(v).context("parse warp config")?;
-            Arc::new(outbound::OutboundManager::new(wg_cfg, dns.clone()).await?)
+            Some(Arc::new(outbound::warp::WarpOutbound::new(wg_cfg).await?))
         }
-        None => Arc::new(outbound::OutboundManager::new_direct_only()),
+        None => None,
+    };
+    let manager = Arc::new(outbound::OutboundManager::new(warp_dialer.clone()));
+
+    let dns_direct = Arc::new(dns::DnsResolver::new(&config.dns_direct));
+    let dns_warp = match &warp_dialer {
+        Some(dialer) => Arc::new(dns::DnsResolver::new_via(&config.dns_warp, dialer.clone())),
+        None => Arc::new(dns::DnsResolver::new(&config.dns_warp)),
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -153,7 +159,8 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
     let ctx = inbound::Ctx {
         manager: manager.clone(),
         router: router.clone(),
-        dns: dns.clone(),
+        dns_direct,
+        dns_warp,
         sniff: config.sniff,
     };
 
@@ -183,10 +190,15 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
 
     if let Some(bind) = &config.dns_hijack_bind {
         let bind = parse_bind(bind)?;
-        let dns2 = dns.clone();
+        let deps = dns::DnsHijackDeps {
+            router: router.clone(),
+            direct: ctx.dns_direct.clone(),
+            warp: ctx.dns_warp.clone(),
+            warp_dialer: warp_dialer.clone(),
+        };
         let shutdown = shutdown_rx.clone();
         joins.push(tokio::spawn(async move {
-            if let Err(e) = dns::run_hijack_udp(bind, dns2, shutdown).await {
+            if let Err(e) = dns::run_hijack_udp(bind, deps, shutdown).await {
                 tracing::error!("dns hijack: {e:#}");
             }
         }));
