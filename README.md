@@ -89,6 +89,15 @@ cargo build --release           # default-members = warpgen-bin，只产出一�
 ./target/release/warpgen
 ```
 
+### musl 静态编译（CI）
+
+quiche 的 vendored BoringSSL 是 C++ 代码库，musl 目标必须提供 musl 版 `g++`（Ubuntu 的 `musl-tools` 只有 gcc）。CI（`.github/workflows/x64.yml`、`arm64.yml`）使用 `rust:alpine` 容器：Alpine 自带 musl libc，`apk add build-base` 提供的 `g++` 正好是基于 musl 的 C++ 编译器，无需外部工具链下载。本地构建同理：
+
+```bash
+docker run --rm -v "$PWD":/src -w /src rust:alpine sh -c \
+  'apk add --no-cache build-base cmake perl && cargo build --release --target x86_64-unknown-linux-musl'
+```
+
 打开 `http://<主机>:8080`（默认免登录；启用鉴权时需先登录）可以：
 
 - 生成配置并下载 sing-box JSON

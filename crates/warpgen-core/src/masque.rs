@@ -226,7 +226,8 @@ pub async fn register_masque(options: &RegisterOptions) -> Result<MasqueIdentity
 
     Ok(MasqueIdentity {
         device_id: device.id,
-        token: device.token,
+        // PATCH 响应不回 token；同一台设备的 token 就是注册（POST /reg）时颁发的那个。
+        token: wg.token,
         license: device.account.license,
         ipv4: device.config.interface.addresses.v4,
         ipv6: device.config.interface.addresses.v6,

@@ -184,6 +184,9 @@ struct RegisterRequest {
 #[derive(Debug, Deserialize)]
 pub(crate) struct DeviceResponse {
     id: String,
+    /// POST /reg 响应必含 token；PATCH /reg/{id} 响应不回 token（token 注册时颁发、换 key 不变）。
+    /// 因此 default 为空，POST 路径在 register() 里显式校验 fail-fast。
+    #[serde(default)]
     token: String,
     #[serde(default)]
     account: Account,
@@ -342,6 +345,10 @@ pub async fn register(options: &RegisterOptions) -> Result<Identity> {
     }
 
     let device = device.ok_or_else(|| CoreError::AllHostsFailed(failures.join("; ")))?;
+    // POST /reg 响应必须带 token（后续 PATCH/删除等都靠它鉴权），缺了就是异常响应，fail-fast。
+    if device.token.is_empty() {
+        return Err(CoreError::MissingField("token"));
+    }
     let peer = device
         .config
         .peers
@@ -394,5 +401,27 @@ mod tests {
             parse_reserved("!!!not-base64!!!"),
             Err(CoreError::BadReserved(_))
         ));
+    }
+
+    #[test]
+    fn patch_response_without_token_parses() {
+        // PATCH /reg/{id}（MASQUE 换 key）的成功响应不含 token；
+        // token 只在 POST /reg 颁发，解析不能因为缺 token 失败。
+        let body = r#"{
+            "id": "dev-1",
+            "account": {"license": "lic"},
+            "config": {
+                "client_id": "AQID",
+                "interface": {"addresses": {"v4": "172.16.0.2"}},
+                "peers": [{
+                    "public_key": "-----BEGIN PUBLIC KEY-----\nA\n-----END PUBLIC KEY-----",
+                    "endpoint": {"host": "engage.cloudflareclient.com:2408"}
+                }]
+            }
+        }"#;
+        let device: DeviceResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(device.id, "dev-1");
+        assert!(device.token.is_empty());
+        assert_eq!(device.account.license, "lic");
     }
 }
