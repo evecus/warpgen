@@ -18,8 +18,10 @@ license = "MIT"
 rust-version = "1.85"
 
 [profile.release]
-strip = true
-debug = false
+# 保留行号表与符号表：段错误/panic 后可用 dmesg 的 ip 偏移 +
+# addr2line（或 gdb）映射回源码行；体积略增，便于线上排障。
+strip = "none"
+debug = 1
 codegen-units = 1
 lto = true
 opt-level = 2
