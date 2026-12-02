@@ -59,6 +59,20 @@ pub async fn resolve_fakeip(
     Some((SocketAddr::new(real, dest.port()), domain))
 }
 
+/// tproxy 内 53 端口兜底劫持依赖（不依赖 nft redirect；两侧上游都空则 None）。
+pub fn dns_hijack_deps(ctx: &Ctx) -> Option<crate::client::dns::DnsHijackDeps> {
+    if ctx.dns_direct.is_empty_upstream() && ctx.dns_warp.is_empty_upstream() {
+        return None;
+    }
+    Some(crate::client::dns::DnsHijackDeps {
+        router: ctx.router.clone(),
+        direct: ctx.dns_direct.clone(),
+        warp: ctx.dns_warp.clone(),
+        warp_dialer: ctx.manager.warp_dialer(),
+        fakeip: ctx.fakeip.clone(),
+    })
+}
+
 /// 决策 + 解析一体：域名规则先定初步出站 → 用该出站绑定的 DNS 解析 →
 /// IP 规则 → MATCH / 默认策略。block 出站不解析、不建连。
 /// 返回 `(policy, dest, domain)`；block 时 `dest` 为 None。

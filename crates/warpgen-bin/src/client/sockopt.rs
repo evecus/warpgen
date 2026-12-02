@@ -82,6 +82,28 @@ pub async fn bind_udp(bind: SocketAddr) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(sock.into())?)
 }
 
+// ── 监听助手（ant `sockopt.rs` 同款语义） ────────────────────────────────────
+
+/// `::` 通配 = 双栈（IPV6_V6ONLY=0）。
+pub fn is_dual_stack(addr: &SocketAddr) -> bool {
+    matches!(addr, SocketAddr::V6(a) if a.ip().is_unspecified())
+}
+
+/// IPv4-mapped IPv6（`::ffff:a.b.c.d`，双栈 socket 上常见）归一化为 v4。
+pub fn canonical(addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(a) = addr {
+        if let Some(v4) = a.ip().to_ipv4_mapped() {
+            return SocketAddr::new(v4.into(), a.port());
+        }
+    }
+    addr
+}
+
+/// 双栈地址在 IPv6 不可用时的 `0.0.0.0` 回退。
+pub fn v4_fallback(addr: &SocketAddr) -> Option<SocketAddr> {
+    is_dual_stack(addr).then(|| SocketAddr::from(([0, 0, 0, 0], addr.port())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

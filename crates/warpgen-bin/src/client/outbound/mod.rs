@@ -45,6 +45,11 @@ impl OutboundManager {
         self.warp.is_some()
     }
 
+    /// warp 出站（代理 DNS 查询 / tproxy 内 DNS 兜底劫持复用同一条隧道）。
+    pub fn warp_dialer(&self) -> Option<Arc<dyn OutboundDialer>> {
+        self.warp.clone()
+    }
+
     fn select(&self, policy: Policy) -> Option<Arc<dyn OutboundDialer>> {
         match policy {
             Policy::Warp => self.warp.clone(),

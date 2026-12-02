@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::time::timeout;
 
@@ -57,7 +59,7 @@ impl DnsResolver {
         &self.servers
     }
 
-    fn is_empty_upstream(&self) -> bool {
+    pub(crate) fn is_empty_upstream(&self) -> bool {
         self.servers.is_empty()
     }
 
@@ -408,6 +410,7 @@ async fn query_via_once(
 /// 53 劫持依赖：上游与路由绑定。收到查询后按域名路由决策选路径：
 /// direct → 直连 DNS；warp → Fake-IP（启用时分配假地址，查询经 WARP 隧道
 /// 真实解析延迟到出站阶段）；block → 返回空 NOERROR 响应（`rcode://success` 语义）。
+#[derive(Clone)]
 pub struct DnsHijackDeps {
     pub router: Arc<crate::client::router::Router>,
     pub direct: Arc<DnsResolver>,
@@ -419,6 +422,46 @@ pub struct DnsHijackDeps {
 }
 
 /// UDP DNS 劫持：按路由决策转发原始查询（不解包重建，保真 EDNS）。
+/// 单条 DNS 查询的劫持应答（UDP 劫持监听 / TCP 劫持 / tproxy 兜底共用）：
+/// 按域名路由决策选路径 —— direct 转发直连上游；warp 优先 Fake-IP 应答
+/// （按 qtype 选地址族），否则经 WARP 隧道转发；block 返回空 NOERROR。
+pub(crate) async fn hijack_answer(deps: &DnsHijackDeps, default: Policy, query: &[u8]) -> Option<Vec<u8>> {
+    let host = parse_question_host(query);
+    let policy = match &host {
+        Some(h) => deps.router.decide_domain(h).await.unwrap_or(default),
+        None => default,
+    };
+    match policy {
+        // block 出站：空 NOERROR（RCODE=0，无记录）。
+        Policy::Block => Some(build_empty_success(query)),
+        Policy::Direct => forward_first(deps.direct.servers(), query).await,
+        Policy::Warp => {
+            // Fake-IP：warp 出站域名返回假地址（按 qtype 选地址族）。
+            let fake = match (&deps.fakeip, &host) {
+                (Some(pool), Some(h)) => {
+                    let qtype = parse_question_qtype(query);
+                    let v6 = qtype == Some(28);
+                    pool.allocate(h, v6).map(|ip| (ip, qtype))
+                }
+                _ => None,
+            };
+            match fake {
+                // AAAA 查询但没有 v6 池：返回空 NOERROR，客户端回落 A。
+                Some((ip, Some(qt))) if qt == ip_qtype(&ip) => {
+                    Some(build_fakeip_response(query, ip))
+                }
+                Some((_, Some(_))) => Some(build_empty_success(query)),
+                Some((ip, None)) => Some(build_fakeip_response(query, ip)),
+                None => match &deps.warp_dialer {
+                    Some(dialer) => forward_via_first(dialer, deps.warp.servers(), query).await,
+                    None => forward_first(deps.warp.servers(), query).await,
+                },
+            }
+        }
+    }
+}
+
+/// UDP DNS 劫持监听：按路由决策转发原始查询（不解包重建，保真 EDNS）。
 pub async fn run_hijack_udp(
     bind: SocketAddr,
     deps: DnsHijackDeps,
@@ -427,8 +470,7 @@ pub async fn run_hijack_udp(
     if deps.direct.is_empty_upstream() && deps.warp.is_empty_upstream() {
         anyhow::bail!("dns hijack requires at least one dns upstream (direct or warp)");
     }
-    let sock = tokio::net::UdpSocket::bind(bind).await?;
-    let sock = Arc::new(sock);
+    let sock = Arc::new(tokio::net::UdpSocket::bind(bind).await?);
     tracing::info!("dns hijack udp listening on {bind}");
 
     let default = deps.router.default();
@@ -447,52 +489,69 @@ pub async fn run_hijack_udp(
                 };
                 let payload = buf[..n].to_vec();
                 let sock2 = sock.clone();
-                let deps2 = DnsHijackDeps {
-                    router: deps.router.clone(),
-                    direct: deps.direct.clone(),
-                    warp: deps.warp.clone(),
-                    warp_dialer: deps.warp_dialer.clone(),
-                    fakeip: deps.fakeip.clone(),
-                };
+                let deps2 = deps.clone();
                 tokio::spawn(async move {
-                    let host = parse_question_host(&payload);
-                    let policy = match &host {
-                        Some(h) => deps2.router.decide_domain(h).await.unwrap_or(default),
-                        None => default,
-                    };
-                    let reply = match policy {
-                        // block 出站：空 NOERROR（RCODE=0，无记录）。
-                        Policy::Block => Some(build_empty_success(&payload)),
-                        Policy::Direct => forward_first(deps2.direct.servers(), &payload).await,
-                        Policy::Warp => {
-                            // Fake-IP：warp 出站域名返回假地址（按 qtype 选地址族）。
-                            let fake = match (&deps2.fakeip, &host) {
-                                (Some(pool), Some(h)) => {
-                                    let qtype = parse_question_qtype(&payload);
-                                    let v6 = qtype == Some(28);
-                                    pool.allocate(h, v6).map(|ip| (ip, qtype))
-                                }
-                                _ => None,
-                            };
-                            match fake {
-                                // AAAA 查询但没有 v6 池：返回空 NOERROR，客户端回落 A。
-                                Some((ip, Some(qt))) if qt == ip_qtype(&ip) => {
-                                    Some(build_fakeip_response(&payload, ip))
-                                }
-                                Some((_, Some(_))) => Some(build_empty_success(&payload)),
-                                Some((ip, None)) => Some(build_fakeip_response(&payload, ip)),
-                                None => match &deps2.warp_dialer {
-                                    Some(dialer) => {
-                                        forward_via_first(dialer, deps2.warp.servers(), &payload)
-                                            .await
-                                    }
-                                    None => forward_first(deps2.warp.servers(), &payload).await,
-                                },
-                            }
-                        }
-                    };
-                    if let Some(resp) = reply {
+                    if let Some(resp) = hijack_answer(&deps2, default, &payload).await {
                         let _ = sock2.send_to(&resp, peer).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// TCP DNS 劫持监听（nft 把 TCP 53 一并 redirect 进来；RFC 1035 §4.2.2
+/// 2 字节长度前缀帧）。每连接一个 task，连接内可承载多条查询。
+pub async fn run_hijack_tcp(
+    bind: SocketAddr,
+    deps: DnsHijackDeps,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    if deps.direct.is_empty_upstream() && deps.warp.is_empty_upstream() {
+        anyhow::bail!("dns hijack requires at least one dns upstream (direct or warp)");
+    }
+    let listener = TcpListener::bind(bind).await?;
+    tracing::info!("dns hijack tcp listening on {bind}");
+    let default = deps.router.default();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            r = listener.accept() => {
+                let (mut stream, _peer) = match r {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::debug!("dns hijack tcp accept: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let deps2 = deps.clone();
+                tokio::spawn(async move {
+                    loop {
+                        // 读取 2 字节长度前缀 + 查询报文。
+                        let mut len_buf = [0u8; 2];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            return; // EOF / 连接错误
+                        }
+                        let len = u16::from_be_bytes(len_buf) as usize;
+                        if len == 0 {
+                            return;
+                        }
+                        let mut query = vec![0u8; len];
+                        if stream.read_exact(&mut query).await.is_err() {
+                            return;
+                        }
+                        match hijack_answer(&deps2, default, &query).await {
+                            Some(resp) => {
+                                let frame = (resp.len() as u16).to_be_bytes();
+                                if stream.write_all(&frame).await.is_err()
+                                    || stream.write_all(&resp).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            None => return, // 上游全失败：断开让客户端重试
+                        }
                     }
                 });
             }
@@ -549,6 +608,87 @@ async fn forward_once(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本地 mock 上游 + UDP/TCP 劫持往返：劫持监听把查询原样转发给 mock
+    /// 上游并回写应答（UDP send_to；TCP 2 字节长度帧）。
+    #[tokio::test]
+    async fn hijack_udp_and_tcp_roundtrip() {
+        // mock DNS 上游：置 QR + RA 原样回显。
+        let upstream = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let up_addr = upstream.local_addr().unwrap();
+        let up2 = upstream.clone();
+        tokio::spawn(async move {
+            let mut b = vec![0u8; 65535];
+            loop {
+                if let Ok((n, peer)) = up2.recv_from(&mut b).await {
+                    let mut r = b[..n].to_vec();
+                    r[2] |= 0x80;
+                    r[3] |= 0x80;
+                    let _ = up2.send_to(&r, peer).await;
+                }
+            }
+        });
+
+        let deps = DnsHijackDeps {
+            router: Arc::new(crate::client::router::Router::new(&[], None, Policy::Direct).unwrap()),
+            direct: Arc::new(DnsResolver::new(&[up_addr.to_string()])),
+            warp: Arc::new(DnsResolver::new(&[])),
+            warp_dialer: None,
+            fakeip: None,
+        };
+
+        let query = build_query("hijack.test", 1).unwrap();
+
+        // UDP 劫持
+        let (udp_tx, mut udp_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let udp_query = query.clone();
+        tokio::spawn(async move {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sock.send_to(&udp_query, "127.0.0.1:35353").await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.recv(&mut buf).await.unwrap();
+            let _ = udp_tx.send(buf[..n].to_vec()).await;
+        });
+        let deps_udp = deps.clone();
+        tokio::spawn(async move {
+            let _ = run_hijack_udp(
+                "127.0.0.1:35353".parse().unwrap(),
+                deps_udp,
+                tokio::sync::watch::channel(false).1,
+            )
+            .await;
+        });
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(3), udp_rx.recv())
+            .await
+            .expect("udp hijack reply timeout")
+            .expect("udp hijack reply empty");
+        assert_eq!(resp[3] & 0x80, 0x80, "QR must be set");
+        assert_eq!(&resp[0..2], &query[0..2], "transaction id preserved");
+
+        // TCP 劫持（DNS over TCP）
+        let deps_tcp = deps.clone();
+        tokio::spawn(async move {
+            let _ = run_hijack_tcp(
+                "127.0.0.1:35354".parse().unwrap(),
+                deps_tcp,
+                tokio::sync::watch::channel(false).1,
+            )
+            .await;
+        });
+        // 等监听就绪
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut stream = tokio::net::TcpStream::connect("127.0.0.1:35354").await.unwrap();
+        stream.write_all(&(query.len() as u16).to_be_bytes()).await.unwrap();
+        stream.write_all(&query).await.unwrap();
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).await.expect("tcp hijack reply timeout");
+        let n = u16::from_be_bytes(len_buf) as usize;
+        let mut resp = vec![0u8; n];
+        stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[3] & 0x80, 0x80, "QR must be set");
+        assert_eq!(&resp[0..2], &query[0..2], "transaction id preserved");
+    }
+
 
     #[test]
     fn query_roundtrip_shape() {

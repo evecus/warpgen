@@ -233,13 +233,21 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
             warp_dialer: warp_dialer.clone(),
             fakeip: fakeip.clone(),
         };
+        // UDP + TCP 双监听：nft dns hijack 把 53 端口的 tcp+udp 一并 redirect 过来。
         let shutdown = shutdown_rx.clone();
+        let deps_udp = deps.clone();
         joins.push(tokio::spawn(async move {
-            if let Err(e) = dns::run_hijack_udp(bind, deps, shutdown).await {
-                tracing::error!("dns hijack: {e:#}");
+            if let Err(e) = dns::run_hijack_udp(bind, deps_udp, shutdown).await {
+                tracing::error!("dns hijack udp: {e:#}");
             }
         }));
-        tracing::info!("dns hijack listening on {bind}");
+        let shutdown = shutdown_rx.clone();
+        joins.push(tokio::spawn(async move {
+            if let Err(e) = dns::run_hijack_tcp(bind, deps, shutdown).await {
+                tracing::error!("dns hijack tcp: {e:#}");
+            }
+        }));
+        tracing::info!("dns hijack listening on {bind} (udp+tcp)");
     }
 
     if joins.is_empty() {

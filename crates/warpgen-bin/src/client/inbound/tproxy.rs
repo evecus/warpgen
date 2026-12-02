@@ -6,9 +6,12 @@
 //! 需要 `CAP_NET_ADMIN` / `CAP_NET_RAW`，并配合 iptables/nftables 的
 //! TPROXY 规则把流量转进来。
 
-use super::Ctx;
+use super::{dns_hijack_deps, Ctx};
+use crate::client::dns::hijack_answer;
 use crate::client::outbound::relay;
+use crate::client::sockopt;
 use crate::client::Policy;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use anyhow::{Context, Result};
 use etherparse::PacketBuilder;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -45,14 +48,25 @@ pub async fn run_tproxy(bind: SocketAddr, ctx: Ctx, shutdown: watch::Receiver<bo
 // ── TCP ──────────────────────────────────────────────────────────────────────
 
 async fn run_tcp(bind: SocketAddr, ctx: Ctx, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-    let listener = TcpListener::from_std(bind_tproxy_tcp(bind)?)?;
+    // `::` 双栈在 IPv6 不可用时回退 0.0.0.0（ant 同款）。
+    let std_listener = match bind_tproxy_tcp(bind) {
+        Ok(l) => l,
+        Err(e) => match sockopt::v4_fallback(&bind) {
+            Some(v4) => {
+                tracing::warn!("tproxy tcp bind {bind}: {e}; falling back to {v4}");
+                bind_tproxy_tcp(v4)?
+            }
+            None => return Err(e),
+        },
+    };
+    let listener = TcpListener::from_std(std_listener)?;
     tracing::info!("tproxy TCP listening on {bind}");
     loop {
         tokio::select! {
             _ = shutdown.changed() => return Ok(()),
             r = listener.accept() => {
                 let (stream, peer) = match r {
-                    Ok(v) => v,
+                    Ok((s, p)) => (s, sockopt::canonical(p)),
                     Err(e) => {
                         tracing::warn!("tproxy accept: {e}");
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -75,9 +89,13 @@ fn bind_tproxy_tcp(addr: SocketAddr) -> Result<StdTcpListener> {
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     if addr.is_ipv6() {
-        socket.set_only_v6(false)?;
+        let dual = sockopt::is_dual_stack(&addr);
+        // `::` = 单个双栈 socket 同时服务 v4/v6；显式 only_v6，不依赖内核默认。
+        socket.set_only_v6(!dual)?;
         set_ip_transparent_v6(socket.as_raw_fd())?;
-        set_ip_transparent_v4(socket.as_raw_fd())?;
+        if dual {
+            set_ip_transparent_v4(socket.as_raw_fd())?;
+        }
     } else {
         set_ip_transparent_v4(socket.as_raw_fd())?;
     }
@@ -94,6 +112,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, ctx: Ctx) -> Result
     let dest = stream
         .local_addr()
         .ok()
+        .map(sockopt::canonical)
         .filter(|a| a.port() != 0)
         .or_else(|| {
             if peer.is_ipv4() {
@@ -104,6 +123,16 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, ctx: Ctx) -> Result
         })
         .unwrap_or(peer);
     tracing::debug!("tproxy tcp {} -> {}", peer, dest);
+
+    // 53 端口兜底劫持（nft dns_hijack 未配置时生效，对齐 ant hijack_dns_tcp）：
+    // DNS-over-TCP 直接本地应答，不经代理出站。
+    if dest.port() == 53 {
+        if let Some(deps) = dns_hijack_deps(&ctx) {
+            tracing::debug!("tproxy tcp hijack dns {peer} -> {dest}");
+            let default = deps.router.default();
+            return hijack_dns_tcp(stream, deps, default).await;
+        }
+    }
 
     // 目标是 IP：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
     let mut domain = super::peek_sniff_tcp(&mut stream, ctx.sniff).await;
@@ -142,12 +171,51 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, ctx: Ctx) -> Result
     Ok(())
 }
 
+/// TCP DNS 劫持（RFC 1035 §4.2.2：2 字节长度前缀帧，连接内多条查询）。
+async fn hijack_dns_tcp(
+    mut stream: TcpStream,
+    deps: crate::client::dns::DnsHijackDeps,
+    default: Policy,
+) -> Result<()> {
+    loop {
+        let mut len_buf = [0u8; 2];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len == 0 {
+            anyhow::bail!("bad dns tcp length 0");
+        }
+        let mut query = vec![0u8; len];
+        stream.read_exact(&mut query).await?;
+        match hijack_answer(&deps, default, &query).await {
+            Some(resp) => {
+                stream.write_all(&(resp.len() as u16).to_be_bytes()).await?;
+                stream.write_all(&resp).await?;
+            }
+            None => anyhow::bail!("dns upstream failed"),
+        }
+    }
+}
+
 // ── UDP ──────────────────────────────────────────────────────────────────────
 
 type UdpNatKey = (SocketAddr, SocketAddr);
 
 async fn run_udp(bind: SocketAddr, ctx: Ctx, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-    let sock = Arc::new(bind_tproxy_udp(bind)?);
+    let (sock, bind) = match bind_tproxy_udp(bind) {
+        Ok(s) => (s, bind),
+        Err(e) => match sockopt::v4_fallback(&bind) {
+            Some(v4) => {
+                tracing::warn!("tproxy udp bind {bind}: {e}; falling back to {v4}");
+                (bind_tproxy_udp(v4)?, v4)
+            }
+            None => return Err(e),
+        },
+    };
+    let sock = Arc::new(sock);
     let raw = Arc::new(RawSockets::new(bind).context("create raw socket (need CAP_NET_RAW)")?);
     tracing::info!("tproxy UDP listening on {bind}");
 
@@ -159,7 +227,7 @@ async fn run_udp(bind: SocketAddr, ctx: Ctx, mut shutdown: watch::Receiver<bool>
         let (n, peer, dest) = tokio::select! {
             _ = shutdown.changed() => return Ok(()),
             r = recv_tproxy_udp(&sock, &mut buf) => match r {
-                Ok(v) => v,
+                Ok((n, p, d)) => (n, sockopt::canonical(p), sockopt::canonical(d)),
                 Err(e) => {
                     tracing::debug!("tproxy udp recv: {e:#}");
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -228,10 +296,15 @@ async fn udp_session_worker(
         Some(d) => d,
         None => return Ok(()),
     };
-    // UDP 嗅探：QUIC Initial SNI 用于分流；DNS 查询仅记录（劫持走 dns_hijack 监听）。
+    // UDP 嗅探：QUIC Initial SNI 用于分流；DNS 查询在 53 端口 / 内容命中时兜底劫持
+    // （nft dns_hijack 未配置时生效，对齐 ant hijack_dns_udp）。
     let sniffed = crate::client::sniff::sniff_udp_ex(&first, ctx.sniff, true);
     let mut domain = sniffed.domain;
     if sniffed.dns || dest.port() == 53 {
+        if let Some(deps) = dns_hijack_deps(&ctx) {
+            tracing::debug!("tproxy udp hijack dns {peer} -> {dest}");
+            return hijack_dns_udp(&raw, peer, dest, first, rx, deps).await;
+        }
         tracing::debug!("tproxy udp dns {peer} -> {dest} ({:?})", domain);
     }
     // Fake-IP 目标：反查域名，强制 warp 出站（真实 IP 经代理 DNS 解析）。
@@ -298,16 +371,49 @@ async fn udp_session_worker(
     Ok(())
 }
 
+/// UDP DNS 劫持：收 50ms 内的后续查询后逐条本地应答，回包以原目的地址
+/// 为源经 raw socket 伪造发回（ant hijack_dns_udp 同款）。
+async fn hijack_dns_udp(
+    raw: &RawSockets,
+    peer: SocketAddr,
+    dest: SocketAddr,
+    first: Vec<u8>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    deps: crate::client::dns::DnsHijackDeps,
+) -> Result<()> {
+    let default = deps.router.default();
+    let mut queries = vec![first];
+    while let Ok(Some(q)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+        queries.push(q);
+    }
+    for query in queries {
+        match hijack_answer(&deps, default, &query).await {
+            Some(resp) => {
+                if let Err(e) = sendto_with_src(raw, &resp, peer, dest) {
+                    tracing::debug!("tproxy udp hijack dns reply: {e}");
+                }
+            }
+            None => tracing::debug!("tproxy udp hijack dns upstream failed"),
+        }
+    }
+    Ok(())
+}
+
 fn bind_tproxy_udp(addr: SocketAddr) -> Result<UdpSocket> {
     let domain = if addr.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
+    let _ = socket.set_reuse_port(true);
     if addr.is_ipv6() {
-        socket.set_only_v6(false)?;
+        let dual = sockopt::is_dual_stack(&addr);
+        socket.set_only_v6(!dual)?;
         set_ip_transparent_v6(socket.as_raw_fd())?;
         set_recv_origdst_v6(socket.as_raw_fd())?;
-        set_ip_transparent_v4(socket.as_raw_fd())?;
-        set_recv_origdst_v4(socket.as_raw_fd())?;
+        if dual {
+            // 双栈 socket 上到达的 IPv4 包经 IPv4 cmsg 携带原目的地址。
+            set_ip_transparent_v4(socket.as_raw_fd())?;
+            set_recv_origdst_v4(socket.as_raw_fd())?;
+        }
     } else {
         set_ip_transparent_v4(socket.as_raw_fd())?;
         set_recv_origdst_v4(socket.as_raw_fd())?;
