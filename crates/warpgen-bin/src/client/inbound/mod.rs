@@ -90,6 +90,10 @@ pub async fn decide_and_resolve(
         if let Some((dest, domain)) = resolve_fakeip(ctx, SocketAddr::new(ip, port)).await {
             return Ok((Policy::Warp, Some(dest), Some(domain)));
         }
+        // 落在假地址段却无映射 / 解析失败：报错，不拨号到假地址。
+        if ctx.fakeip.as_ref().is_some_and(|p| p.contains(canonical)) {
+            anyhow::bail!("fakeip {canonical} has no mapping or resolve failed");
+        }
         let dest = SocketAddr::new(ip, port);
         let policy = ctx.router.decide(None, canonical).await;
         return Ok((policy, (policy != Policy::Block).then_some(dest), None));

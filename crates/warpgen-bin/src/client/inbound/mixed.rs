@@ -162,11 +162,11 @@ async fn decide_with_sniff(
         .map(|p| p.contains(ip.to_canonical()))
         .unwrap_or(false);
     if fakeip_hit {
-        if let Some((dest, domain)) =
-            super::resolve_fakeip(ctx, SocketAddr::new(ip, port)).await
-        {
-            return Ok((Policy::Warp, Some(dest), Some(domain)));
-        }
+        return match super::resolve_fakeip(ctx, SocketAddr::new(ip, port)).await {
+            Some((dest, domain)) => Ok((Policy::Warp, Some(dest), Some(domain))),
+            // 无映射 / 代理 DNS 解析失败：按 block 处理，不拨号到假地址。
+            None => Ok((Policy::Block, None, None)),
+        };
     }
     // IP 直连目标：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
     let mut domain = None;

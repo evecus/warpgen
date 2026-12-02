@@ -366,7 +366,8 @@ fn build_fakeip_response(query: &[u8], ip: IpAddr) -> Vec<u8> {
     out.extend_from_slice(&[0xC0, 0x0C]); // name 指针 → question
     out.extend_from_slice(&rtype.to_be_bytes());
     out.extend_from_slice(&[0, 1]); // class IN
-    out.extend_from_slice(&60u32.to_be_bytes()); // TTL
+    // TTL=1（对齐 ant）：映射只在内存里，重启会丢，客户端不应长期缓存假地址。
+    out.extend_from_slice(&1u32.to_be_bytes()); // TTL
     out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
     out.extend_from_slice(&rdata);
     out
@@ -436,26 +437,24 @@ pub(crate) async fn hijack_answer(deps: &DnsHijackDeps, default: Policy, query: 
         Policy::Block => Some(build_empty_success(query)),
         Policy::Direct => forward_first(deps.direct.servers(), query).await,
         Policy::Warp => {
-            // Fake-IP：warp 出站域名返回假地址（按 qtype 选地址族）。
-            let fake = match (&deps.fakeip, &host) {
-                (Some(pool), Some(h)) => {
-                    let qtype = parse_question_qtype(query);
-                    let v6 = qtype == Some(28);
-                    pool.allocate(h, v6).map(|ip| (ip, qtype))
+            // Fake-IP（对齐 ant）：只对 A(1) / AAAA(28) 查询做假地址应答。
+            //  - 该地址族没有对应池（或池耗尽）：返回空 NOERROR，绝不转发真实解析，
+            //    否则客户端会拿到真实 IP 直连，绕过 fakeip / tproxy；
+            //  - 其他 qtype（HTTPS / TXT / MX / SRV ...）：不占用假地址，照常转发。
+            if let (Some(pool), Some(h)) = (&deps.fakeip, &host) {
+                match parse_question_qtype(query) {
+                    Some(qt @ (1 | 28)) => {
+                        return Some(match pool.allocate(h, qt == 28) {
+                            Some(ip) => build_fakeip_response(query, ip),
+                            None => build_empty_success(query),
+                        });
+                    }
+                    _ => {}
                 }
-                _ => None,
-            };
-            match fake {
-                // AAAA 查询但没有 v6 池：返回空 NOERROR，客户端回落 A。
-                Some((ip, Some(qt))) if qt == ip_qtype(&ip) => {
-                    Some(build_fakeip_response(query, ip))
-                }
-                Some((_, Some(_))) => Some(build_empty_success(query)),
-                Some((ip, None)) => Some(build_fakeip_response(query, ip)),
-                None => match &deps.warp_dialer {
-                    Some(dialer) => forward_via_first(dialer, deps.warp.servers(), query).await,
-                    None => forward_first(deps.warp.servers(), query).await,
-                },
+            }
+            match &deps.warp_dialer {
+                Some(dialer) => forward_via_first(dialer, deps.warp.servers(), query).await,
+                None => forward_first(deps.warp.servers(), query).await,
             }
         }
     }

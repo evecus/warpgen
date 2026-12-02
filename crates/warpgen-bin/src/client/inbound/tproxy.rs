@@ -134,21 +134,32 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, ctx: Ctx) -> Result
         }
     }
 
-    // 目标是 IP：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
-    let mut domain = super::peek_sniff_tcp(&mut stream, ctx.sniff).await;
-    if let Some(d) = &domain {
-        tracing::debug!("tproxy tcp sniff {dest} -> {d}");
-    }
     // Fake-IP 目标：反查域名，强制 warp 出站（真实 IP 经代理 DNS 解析）。
+    // 先判断 fakeip 再嗅探：命中时域名已知，不必等首包（避免服务端先发的协议白等 200ms）。
     let fakeip_hit = ctx
         .fakeip
         .as_ref()
         .map(|p| p.contains(dest.ip().to_canonical()))
         .unwrap_or(false);
-    let dest = if let Some((real, d)) = super::resolve_fakeip(&ctx, dest).await {
-        domain = Some(d);
-        real
+    let domain;
+    let dest = if fakeip_hit {
+        match super::resolve_fakeip(&ctx, dest).await {
+            Some((real, d)) => {
+                domain = Some(d);
+                real
+            }
+            None => {
+                // 假地址无映射或代理 DNS 解析失败：拒绝，不拨号到假地址（黑洞，只能等超时）。
+                tracing::debug!("tproxy tcp fakeip {dest} unresolved, reject");
+                return Ok(());
+            }
+        }
     } else {
+        // 目标是 IP：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
+        domain = super::peek_sniff_tcp(&mut stream, ctx.sniff).await;
+        if let Some(d) = &domain {
+            tracing::debug!("tproxy tcp sniff {dest} -> {d}");
+        }
         dest
     };
     let policy = if fakeip_hit {
@@ -313,9 +324,17 @@ async fn udp_session_worker(
         .as_ref()
         .map(|p| p.contains(dest.ip().to_canonical()))
         .unwrap_or(false);
-    let dest = if let Some((real, d)) = super::resolve_fakeip(&ctx, dest).await {
-        domain = Some(d);
-        real
+    let dest = if fakeip_hit {
+        match super::resolve_fakeip(&ctx, dest).await {
+            Some((real, d)) => {
+                domain = Some(d);
+                real
+            }
+            None => {
+                tracing::debug!("tproxy udp fakeip {dest} unresolved, drop");
+                return Ok(());
+            }
+        }
     } else {
         dest
     };
