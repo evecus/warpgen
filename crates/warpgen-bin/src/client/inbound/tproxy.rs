@@ -470,18 +470,18 @@ fn recvmsg_origdst(fd: i32, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, So
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_IP && (*cmsg).cmsg_type == libc::IP_RECVORIGDSTADDR {
-                let sa = *libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in;
+                let sa = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in;
                 dest = SocketAddr::new(
-                    std::net::Ipv4Addr::from(u32::from_be((*sa).sin_addr.s_addr)).into(),
-                    u16::from_be((*sa).sin_port),
+                    std::net::Ipv4Addr::from(u32::from_be(std::ptr::addr_of!((*sa).sin_addr.s_addr).read_unaligned())).into(),
+                    u16::from_be(std::ptr::addr_of!((*sa).sin_port).read_unaligned()),
                 );
                 break;
             }
             if (*cmsg).cmsg_level == libc::IPPROTO_IPV6 && (*cmsg).cmsg_type == 74 {
-                let sa = *libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6;
+                let sa = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6;
                 dest = SocketAddr::new(
-                    std::net::Ipv6Addr::from((*sa).sin6_addr.s6_addr).into(),
-                    u16::from_be((*sa).sin6_port),
+                    std::net::Ipv6Addr::from(std::ptr::addr_of!((*sa).sin6_addr.s6_addr).read_unaligned()).into(),
+                    u16::from_be(std::ptr::addr_of!((*sa).sin6_port).read_unaligned()),
                 );
                 break;
             }
