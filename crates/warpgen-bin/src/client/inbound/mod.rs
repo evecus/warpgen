@@ -9,16 +9,16 @@ pub mod tproxy;
 pub use tproxy::run_tproxy;
 pub use mixed::run_mixed;
 
-use crate::outbound::OutboundManager;
-use crate::router::Router;
-use crate::Policy;
+use crate::client::outbound::OutboundManager;
+use crate::client::router::Router;
+use crate::client::Policy;
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 /// 域名 / IP 解析：IP 字面量直过；有 DNS 上游走本 resolver，否则系统解析。
 pub async fn resolve_or_ip(
-    dns: &Arc<crate::dns::DnsResolver>,
+    dns: &Arc<crate::client::dns::DnsResolver>,
     host: &str,
     port: u16,
     known_ip: Option<IpAddr>,
@@ -38,11 +38,25 @@ pub async fn resolve_or_ip(
 }
 
 /// 出站和 DNS 上游绑定：direct → 直连 DNS；warp → 代理 DNS。
-pub fn dns_for(ctx: &Ctx, policy: Policy) -> &Arc<crate::dns::DnsResolver> {
+pub fn dns_for(ctx: &Ctx, policy: Policy) -> &Arc<crate::client::dns::DnsResolver> {
     match policy {
         Policy::Direct => &ctx.dns_direct,
         Policy::Warp | Policy::Block => &ctx.dns_warp,
     }
+}
+
+/// Fake-IP 目标处理：目标是假地址时反查域名，经代理 DNS 解析真实 IP。
+/// 只有 warp 出站域名会拿到 fakeip，因此策略固定为 warp。
+/// 返回 `(真实 dest, 域名)`；非 fakeip 目标返回 None。
+pub async fn resolve_fakeip(
+    ctx: &Ctx,
+    dest: SocketAddr,
+) -> Option<(SocketAddr, String)> {
+    let pool = ctx.fakeip.as_ref()?;
+    let domain = pool.domain_of(dest.ip().to_canonical())?;
+    let real = ctx.dns_warp.resolve(&domain).await?;
+    tracing::debug!("fakeip {} -> {domain} -> {real}", dest.ip());
+    Some((SocketAddr::new(real, dest.port()), domain))
 }
 
 /// 决策 + 解析一体：域名规则先定初步出站 → 用该出站绑定的 DNS 解析 →
@@ -57,8 +71,13 @@ pub async fn decide_and_resolve(
     let h = host.trim_matches(|c| c == '[' || c == ']');
     // IP 字面量 / 已知 IP 目标：无需 DNS。
     if let Some(ip) = dest_ip.or_else(|| h.parse::<IpAddr>().ok()) {
+        let canonical = ip.to_canonical();
+        // Fake-IP 目标：反查域名，强制 warp 出站，经代理 DNS 解析真实 IP。
+        if let Some((dest, domain)) = resolve_fakeip(ctx, SocketAddr::new(ip, port)).await {
+            return Ok((Policy::Warp, Some(dest), Some(domain)));
+        }
         let dest = SocketAddr::new(ip, port);
-        let policy = ctx.router.decide(None, ip.to_canonical()).await;
+        let policy = ctx.router.decide(None, canonical).await;
         return Ok((policy, (policy != Policy::Block).then_some(dest), None));
     }
     // 域名目标：先用域名规则定初步出站，决定用哪个 DNS 上游。
@@ -88,11 +107,13 @@ pub struct Ctx {
     pub manager: Arc<OutboundManager>,
     pub router: Arc<Router>,
     /// 直连出站（direct）域名的 DNS 上游。
-    pub dns_direct: Arc<crate::dns::DnsResolver>,
+    pub dns_direct: Arc<crate::client::dns::DnsResolver>,
     /// 代理出站（warp）域名的 DNS 上游（查询经 WARP 隧道发出）。
-    pub dns_warp: Arc<crate::dns::DnsResolver>,
+    pub dns_warp: Arc<crate::client::dns::DnsResolver>,
     /// 协议嗅探开关（TLS SNI / HTTP Host / QUIC SNI）。
     pub sniff: bool,
+    /// Fake-IP 池（启用 fakeip 时）；warp 出站域名在 DNS 劫持里拿到假地址。
+    pub fakeip: Option<Arc<crate::client::fakeip::FakeIpPool>>,
 }
 
 /// TCP 首包嗅探（200ms 内 peek，失败/超时返回 None）。
@@ -105,7 +126,7 @@ pub async fn peek_sniff_tcp(stream: &mut tokio::net::TcpStream, sniff: bool) -> 
         .await
         .ok()?
         .ok()?;
-    crate::sniff::sniff_tcp_ex(&buf[..n], true, false).domain
+    crate::client::sniff::sniff_tcp_ex(&buf[..n], true, false).domain
 }
 
 /// 非 Linux 平台的 tproxy 占位：直接报错。

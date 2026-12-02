@@ -7,7 +7,7 @@ members = [
     "crates/warpgen-wg",
     "crates/warpgen-netstack",
     "crates/warpgen-masque",
-    "crates/warpgen-client",
+    "crates/warpgen-iproute",
 ]
 default-members = ["crates/warpgen-bin"]
 

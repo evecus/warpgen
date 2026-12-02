@@ -11,6 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
+etherparse = "0.15"
+ipnet = "2.9"
+libc = "0.2"
+ring = "0.17"
+socket2 = { version = "0.5", features = ["all"] }
 frsp = "0.1.0"
 argon2 = "0.5"
 aes-gcm = "0.10"
@@ -33,5 +39,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 warpgen-core = { path = "../warpgen-core" }
 warpgen-scan = { path = "../warpgen-scan" }
-warpgen-client = { path = "../warpgen-client" }
+warpgen-netstack = { path = "../warpgen-netstack" }
+warpgen-masque = { path = "../warpgen-masque" }
+warpgen-iproute = { path = "../warpgen-iproute" }
 warpgen-wg = { path = "../warpgen-wg" }

@@ -48,15 +48,20 @@ pub struct WarpOutbound {
 impl WarpOutbound {
     /// `value` 为对应协议的 sing-box outbound JSON。
     pub async fn new(protocol: TunnelProtocol, value: &serde_json::Value) -> Result<Self> {
+        // mark 防回环：全局 fwmark（sockopt::set_fwmark 已在启动前设置）透传给
+        // 隧道 endpoint socket；cgroup / gid 模式下 fwmark=0 → 不打标。
+        let so_mark = crate::client::sockopt::fwmark_nonzero();
         let inner = match protocol {
             TunnelProtocol::WireGuard => {
-                let cfg =
+                let mut cfg =
                     warpgen_wg::WgConfig::from_singbox(value).context("parse wireguard config")?;
+                cfg.so_mark = so_mark;
                 WarpInner::Wg(Arc::new(WgOutbound::new(&cfg).await?))
             }
             TunnelProtocol::Masque => {
-                let cfg = warpgen_masque::MasqueConfig::from_singbox(value)
+                let mut cfg = warpgen_masque::MasqueConfig::from_singbox(value)
                     .context("parse masque config")?;
+                cfg.so_mark = so_mark;
                 WarpInner::Masque(Arc::new(MasqueOutbound::new(&cfg).await?))
             }
         };

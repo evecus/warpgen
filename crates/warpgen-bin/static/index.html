@@ -23,7 +23,7 @@
     }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
     label { display: block; font-size: 13px; margin-bottom: 4px; }
-    input, textarea {
+    input, textarea, select {
       width: 100%;
       box-sizing: border-box;
       padding: 8px;
@@ -61,6 +61,19 @@
     .error { color: #cf222e; }
     .ok { color: #1a7f37; }
     #loginCard { max-width: 380px; }
+    /* 页签 */
+    .tabs { display: flex; gap: 4px; border-bottom: 2px solid #d0d7de; margin-bottom: 16px; max-width: 960px; }
+    .tabs button {
+      background: transparent; color: #57606a; border: none;
+      border-bottom: 2px solid transparent; border-radius: 0;
+      margin-bottom: -2px; padding: 8px 16px; font-size: 14px;
+    }
+    .tabs button.active { color: #0969da; border-bottom-color: #0969da; font-weight: 600; }
+    .page { display: none; }
+    .page.active { display: block; }
+    .hint { font-size: 12px; color: #77839a; margin: -6px 0 10px; }
+    .switch-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
+    .switch-row input { width: auto; margin: 0; }
   </style>
 </head>
 <body>
@@ -79,113 +92,238 @@
   </div>
 
   <div id="app" style="display:none">
-    <div class="grid">
-      <div class="card">
-        <h2>生成配置</h2>
-        <label>名称（可选）</label>
-        <input id="configName" placeholder="warp-YYYYMMDD-HHMMSS">
-        <button id="genBtn">生成 WARP 配置</button>
-        <button id="scanBtn" class="secondary">扫描端点</button>
-        <div id="actionMsg" class="muted"></div>
-      </div>
+    <div class="tabs">
+      <button id="tab-route" class="active" onclick="showPage('route')">路由配置</button>
+      <button id="tab-warp" onclick="showPage('warp')">WARP 配置</button>
+      <button id="tab-proxy" onclick="showPage('proxy')">代理配置</button>
+    </div>
 
+    <!-- ── 路由配置（代理客户端功能）────────────────────────────────── -->
+    <div class="page active" id="page-route">
       <div class="card">
-        <h2>设置</h2>
-        <label>注册代理（可选，例如 http://127.0.0.1:7890）</label>
-        <input id="proxy">
-        <label>API 主机（每行一个）</label>
-        <textarea id="apiHosts"></textarea>
-        <label>常用扫描端口（逗号分隔；这些端口都没有应答时会自动回退到完整端口表）</label>
-        <input id="scanPorts">
-        <label>并发数</label>
-        <input id="concurrency" type="number" min="1" max="512">
-        <label>TLS 分片（预留开关，当前版本需前置代理）</label>
-        <input id="tlsFragment" type="checkbox">
+        <h2>代理客户端</h2>
+        <div class="grid">
+          <div>
+            <label>mixed 监听（HTTP+SOCKS）</label>
+            <input id="tunnelMixed" placeholder="127.0.0.1:2080">
+          </div>
+          <div>
+            <label>tproxy 监听（Linux，可选）</label>
+            <input id="tunnelTproxy" placeholder="留空则不启用，如 0.0.0.0:7878">
+          </div>
+          <div>
+            <label>默认出站</label>
+            <select id="tunnelOutbound">
+              <option value="warp">warp（WARP 隧道）</option>
+              <option value="direct">direct（直连）</option>
+              <option value="block">block（拒绝）</option>
+            </select>
+          </div>
+          <div>
+            <label>协议嗅探</label>
+            <select id="tunnelSniff">
+              <option value="true">开启（TLS / HTTP / QUIC SNI）</option>
+              <option value="false">关闭</option>
+            </select>
+          </div>
+          <div>
+            <label>直连 DNS 上游（逗号分隔，可选）：direct 出站的域名用它解析</label>
+            <input id="tunnelDnsDirect" placeholder="223.5.5.5,119.29.29.29">
+          </div>
+          <div>
+            <label>代理 DNS 上游（逗号分隔，可选）：warp 出站的域名用它解析，查询经 WARP 隧道发出</label>
+            <input id="tunnelDnsWarp" placeholder="1.1.1.1,8.8.8.8">
+          </div>
+          <div>
+            <label>DNS 劫持监听（UDP，可选）：按路由规则选上游，block 域名返回空响应</label>
+            <input id="tunnelDnsHijack" placeholder="留空则不启用，如 0.0.0.0:5353">
+          </div>
+        </div>
+
+        <h2 style="margin-top:8px">Fake-IP</h2>
+        <div class="hint">启用后，走 warp 代理出站的域名在 DNS 劫持里返回 Fake-IP 假地址；系统流量到达 tproxy 后按假地址反查域名、强制走 warp 出站，真实解析只发生在 WARP 隧道内。需要同时配置 DNS 劫持监听。</div>
+        <div class="switch-row">
+          <input id="tunnelFakeipEnabled" type="checkbox">
+          <span>启用 Fake-IP</span>
+        </div>
+        <div class="grid">
+          <div>
+            <label>Fake-IP v4 网段（CIDR）</label>
+            <input id="tunnelFakeipV4" placeholder="198.18.0.0/15">
+          </div>
+          <div>
+            <label>Fake-IP v6 网段（CIDR，可选）</label>
+            <input id="tunnelFakeipV6" placeholder="fc00::/18">
+          </div>
+        </div>
+
+        <label>分流规则（每行一条：DOMAIN-SUFFIX,cn,direct / IP-CIDR,10.0.0.0/8,direct / MATCH,warp / RULE-SET,/path/rules.frs,direct）</label>
+        <textarea id="tunnelRules" style="min-height:96px;font-family:monospace"></textarea>
         <div style="margin-top:8px">
           <button id="saveSettingsBtn">保存设置</button>
-          <button id="logoutBtn" class="secondary">退出</button>
         </div>
         <div id="settingsMsg" class="muted"></div>
       </div>
     </div>
 
-    <div class="card">
-      <h2>已生成配置</h2>
-      <table>
-        <thead><tr><th>ID</th><th>名称</th><th>Endpoint</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="configRows"></tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <h2>可用端点</h2>
-      <table>
-        <thead><tr><th>主机</th><th>端口</th><th>RTT</th><th>最后发现</th></tr></thead>
-        <tbody id="endpointRows"></tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <h2>隧道</h2>
-      <div id="tunnelStatus" class="muted">未运行</div>
-      <label>使用配置</label>
-      <select id="tunnelConfig" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px"></select>
-      <label>WARP 端点（扫描结果，选择后覆盖配置中的 server）</label>
-      <select id="tunnelEndpoint" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
-        <option value="">使用配置默认（域名）</option>
-      </select>
+    <!-- ── WARP 配置 ───────────────────────────────────────────────── -->
+    <div class="page" id="page-warp">
       <div class="grid">
-        <div>
-          <label>mixed 监听（HTTP+SOCKS）</label>
-          <input id="tunnelMixed" placeholder="127.0.0.1:2080">
+        <div class="card">
+          <h2>生成配置</h2>
+          <label>名称（可选）</label>
+          <input id="configName" placeholder="warp-YYYYMMDD-HHMMSS">
+          <button id="genBtn">生成 WARP 配置</button>
+          <button id="scanBtn" class="secondary">扫描端点</button>
+          <div id="actionMsg" class="muted"></div>
         </div>
-        <div>
-          <label>tproxy 监听（Linux，可选）</label>
-          <input id="tunnelTproxy" placeholder="留空则不启用">
-        </div>
-        <div>
-          <label>隧道协议</label>
-          <select id="tunnelProtocol" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
-            <option value="wireguard">wireguard（UDP 2408 端点）</option>
-            <option value="masque">masque（CONNECT-IP over QUIC/443）</option>
-          </select>
-        </div>
-        <div>
-          <label>默认出站</label>
-          <select id="tunnelOutbound" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
-            <option value="warp">warp（WARP 隧道）</option>
-            <option value="direct">direct（直连）</option>
-            <option value="block">block（拒绝）</option>
-          </select>
-        </div>
-        <div>
-          <label>直连 DNS 上游（逗号分隔，可选）：direct 出站的域名用它解析，留空走系统解析</label>
-          <input id="tunnelDnsDirect" placeholder="223.5.5.5,119.29.29.29">
-        </div>
-        <div>
-          <label>代理 DNS 上游（逗号分隔，可选）：warp 出站的域名用它解析，查询经 WARP 隧道发出</label>
-          <input id="tunnelDnsWarp" placeholder="1.1.1.1,8.8.8.8">
-        </div>
-        <div>
-          <label>DNS 劫持监听（UDP，可选）：按路由规则选上游，block 域名返回空响应</label>
-          <input id="tunnelDnsHijack" placeholder="留空则不启用，如 127.0.0.1:5353">
-        </div>
-        <div>
-          <label>协议嗅探</label>
-          <select id="tunnelSniff" style="width:100%;padding:8px;border:1px solid #d0d7de;border-radius:6px;font:inherit;margin-bottom:10px">
-            <option value="true">开启（TLS / HTTP / QUIC SNI）</option>
-            <option value="false">关闭</option>
-          </select>
+
+        <div class="card">
+          <h2>注册与扫描设置</h2>
+          <label>注册代理（可选，例如 http://127.0.0.1:7890）</label>
+          <input id="proxy">
+          <label>API 主机（每行一个）</label>
+          <textarea id="apiHosts"></textarea>
+          <label>常用扫描端口（逗号分隔）</label>
+          <input id="scanPorts">
+          <label>并发数</label>
+          <input id="concurrency" type="number" min="1" max="512">
+          <label>TLS 分片（预留开关）</label>
+          <input id="tlsFragment" type="checkbox">
+          <div style="margin-top:8px">
+            <button id="saveSettingsBtn2">保存设置</button>
+            <button id="logoutBtn" class="secondary">退出</button>
+          </div>
+          <div id="settingsMsg2" class="muted"></div>
         </div>
       </div>
-      <label>分流规则（每行一条：DOMAIN-SUFFIX,cn,direct / IP-CIDR,10.0.0.0/8,direct / MATCH,warp / RULE-SET,/path/rules.frs,direct）</label>
-      <textarea id="tunnelRules" style="min-height:96px;font-family:monospace"></textarea>
-      <div style="margin-top:8px">
-        <button id="tunnelStartBtn">启动隧道</button>
-        <button id="tunnelStopBtn" class="secondary">停止隧道</button>
-        <button id="tunnelRefreshBtn" class="secondary">刷新状态</button>
+
+      <div class="card">
+        <h2>已生成配置</h2>
+        <table>
+          <thead><tr><th>ID</th><th>名称</th><th>Endpoint</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody id="configRows"></tbody>
+        </table>
       </div>
-      <div id="tunnelMsg" class="muted"></div>
+
+      <div class="card">
+        <h2>可用端点</h2>
+        <table>
+          <thead><tr><th>主机</th><th>端口</th><th>RTT</th><th>最后发现</th></tr></thead>
+          <tbody id="endpointRows"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>WARP 隧道</h2>
+        <div id="tunnelStatus" class="muted">未运行</div>
+        <div class="grid">
+          <div>
+            <label>使用配置</label>
+            <select id="tunnelConfig"></select>
+          </div>
+          <div>
+            <label>WARP 端点（扫描结果，选择后覆盖配置中的 server）</label>
+            <select id="tunnelEndpoint">
+              <option value="">使用配置默认（域名）</option>
+            </select>
+          </div>
+          <div>
+            <label>隧道协议</label>
+            <select id="tunnelProtocol">
+              <option value="wireguard">wireguard（UDP 2408 端点）</option>
+              <option value="masque">masque（CONNECT-IP over QUIC/443）</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-top:8px">
+          <button id="tunnelStartBtn">启动隧道</button>
+          <button id="tunnelStopBtn" class="secondary">停止隧道</button>
+          <button id="tunnelRefreshBtn" class="secondary">刷新状态</button>
+        </div>
+        <div id="tunnelMsg" class="muted"></div>
+      </div>
+    </div>
+
+    <!-- ── 代理配置（ip-auto-route / tproxy）───────────────────────── -->
+    <div class="page" id="page-proxy">
+      <div class="card">
+        <h2>ip-auto-route（nftables tproxy 全局代理）</h2>
+        <div class="hint">
+          启动隧道时自动应用 nftables 劫持规则与策略路由（仅支持 nftables）：
+          本机/LAN 流量按 fwmark 经策略路由进入 tproxy 监听，53 端口可劫持到 DNS 劫持监听；
+          停止隧道或进程退出时自动完整清理。需要 root（CAP_NET_ADMIN）与 nft。
+        </div>
+        <div class="switch-row">
+          <input id="proxyRouteEnabled" type="checkbox">
+          <span>启用 ip-auto-route（启动隧道时自动应用）</span>
+        </div>
+        <div class="switch-row">
+          <input id="proxyIpv6" type="checkbox">
+          <span>同时劫持 IPv6</span>
+        </div>
+        <div class="switch-row">
+          <input id="proxyDnsHijack" type="checkbox">
+          <span>劫持 53 端口 → DNS 劫持监听（需在路由配置页填写 DNS 劫持监听）</span>
+        </div>
+        <div class="switch-row">
+          <input id="proxyFakeipPing" type="checkbox">
+          <span>Fake-IP 网段 ping 放行（ICMP echo redirect 回本机）</span>
+        </div>
+
+        <h2 style="margin-top:8px">防回环</h2>
+        <div class="hint">代理进程自身的流量必须绕过劫持规则，否则会形成回环。cgroup 需要可写 cgroup 挂载（默认自动选择）；gid 按进程有效 GID 放行（可提前 setgid）；mark 按进程 SO_MARK 放行。</div>
+        <div class="grid">
+          <div>
+            <label>防回环机制</label>
+            <select id="proxyBypassType">
+              <option value="cgroup">cgroup（默认，自动降级 mark）</option>
+              <option value="gid">gid（按有效 GID 放行）</option>
+              <option value="mark">mark（按进程 SO_MARK 放行）</option>
+            </select>
+          </div>
+          <div>
+            <label>bypass-gid：额外放行的 GID 列表（逗号分隔）</label>
+            <input id="proxyBypassGid" placeholder="7777,7778">
+          </div>
+          <div>
+            <label>主 GID（bypass-type=gid 时把进程 egid 固定到该 GID，0 = 沿用当前）</label>
+            <input id="proxyPrimaryGid" type="number" min="0" placeholder="0">
+          </div>
+          <div>
+            <label>bypass-uid：额外放行的 UID 列表（逗号分隔）</label>
+            <input id="proxyBypassUid" placeholder="1000">
+          </div>
+          <div>
+            <label>bypass-cgroup：额外放行的 cgroup 路径（逗号分隔）</label>
+            <input id="proxyBypassCgroup" placeholder="system.slice/sshd.service">
+          </div>
+          <div>
+            <label>SO_MARK：进程出站 socket 打标（空 = 默认 255；不得与劫持 fwmark 0x80 同值）</label>
+            <input id="proxySoMark" placeholder="255 或 0xff，留空自动">
+          </div>
+        </div>
+
+        <h2 style="margin-top:8px">LAN 劫持（可选）</h2>
+        <div class="grid">
+          <div>
+            <label>劫持 LAN 侧流量（需要 LAN 入口网卡）</label>
+            <select id="proxyLanProxy">
+              <option value="false">关闭（仅本机）</option>
+              <option value="true">开启（网关模式）</option>
+            </select>
+          </div>
+          <div>
+            <label>LAN 入口网卡（逗号分隔）</label>
+            <input id="proxyLanInterface" placeholder="eth0,br-lan">
+          </div>
+        </div>
+
+        <div style="margin-top:8px">
+          <button id="saveSettingsBtn3">保存设置</button>
+        </div>
+        <div id="settingsMsg3" class="muted"></div>
+      </div>
     </div>
 
     <div class="card">
@@ -197,6 +335,14 @@
   <script>
     const $ = (id) => document.getElementById(id);
     let eventSource = null;
+
+    function showPage(name) {
+      for (const p of ['route', 'warp', 'proxy']) {
+        $('page-' + p).classList.toggle('active', p === name);
+        $('tab-' + p).classList.toggle('active', p === name);
+      }
+    }
+    window.showPage = showPage;
 
     async function api(path, options = {}) {
       const response = await fetch(path, {
@@ -235,7 +381,6 @@
       $('endpointRows').innerHTML = items.map((x) => `
         <tr><td>${escapeHtml(x.host)}</td><td>${x.port}</td><td>${x.rtt_ms} ms</td><td>${escapeHtml(x.last_seen)}</td></tr>
       `).join('') || '<tr><td colspan="4" class="muted">暂无扫描结果</td></tr>';
-      // 用扫描到的端点填充隧道下拉框（保留当前选择）
       const sel = $('tunnelEndpoint');
       const current = sel.value;
       sel.innerHTML = '<option value="">使用配置默认（域名）</option>' +
@@ -253,18 +398,36 @@
       $('tunnelMixed').value = s.tunnel_mixed_bind || '127.0.0.1:2080';
       $('tunnelTproxy').value = s.tunnel_tproxy_bind || '';
       $('tunnelOutbound').value = s.tunnel_outbound || 'warp';
-      $('tunnelProtocol').value = s.tunnel_protocol || 'wireguard';
       $('tunnelRules').value = (s.tunnel_rules || []).join('\n');
       $('tunnelDnsDirect').value = (s.tunnel_dns_direct || []).join(',');
       $('tunnelDnsWarp').value = (s.tunnel_dns_warp || []).join(',');
       $('tunnelDnsHijack').value = s.tunnel_dns_hijack_bind || '';
       $('tunnelSniff').value = s.tunnel_sniff === false ? 'false' : 'true';
+      $('tunnelProtocol').value = s.tunnel_protocol || 'wireguard';
+      // Fake-IP
+      $('tunnelFakeipEnabled').checked = !!s.tunnel_fakeip_enabled;
+      $('tunnelFakeipV4').value = s.tunnel_fakeip_range_v4 || '198.18.0.0/15';
+      $('tunnelFakeipV6').value = s.tunnel_fakeip_range_v6 || '';
+      // 代理配置（ip-auto-route）
+      $('proxyRouteEnabled').checked = !!s.proxy_route_enabled;
+      $('proxyIpv6').checked = !!s.proxy_ipv6;
+      $('proxyDnsHijack').checked = s.proxy_dns_hijack !== false;
+      $('proxyFakeipPing').checked = s.proxy_fakeip_ping !== false;
+      $('proxyBypassType').value = s.proxy_bypass_type || 'cgroup';
+      $('proxyPrimaryGid').value = s.proxy_primary_gid || 0;
+      $('proxyBypassGid').value = (s.proxy_bypass_gid || []).join(',');
+      $('proxyBypassUid').value = (s.proxy_bypass_uid || []).join(',');
+      $('proxyBypassCgroup').value = (s.proxy_bypass_cgroup || []).join(',');
+      $('proxySoMark').value = s.proxy_so_mark || '';
+      $('proxyLanProxy').value = s.proxy_lan_proxy ? 'true' : 'false';
+      $('proxyLanInterface').value = (s.proxy_lan_interface || []).join(',');
     }
 
     async function loadTunnelStatus() {
       const s = await api('/api/tunnel/status');
+      const proxyTag = s.running && s.proxy_route ? ' · ip-auto-route 已应用' : '';
       if (s.running) {
-        $('tunnelStatus').textContent = `运行中 · 配置 ${s.config_name || '?'} · 启动于 ${s.started_at || '?'} · 默认出站 ${s.policy}`;
+        $('tunnelStatus').textContent = `运行中 · 配置 ${s.config_name || '?'} · 启动于 ${s.started_at || '?'} · 默认出站 ${s.policy}${proxyTag}`;
         $('tunnelStatus').className = 'ok';
         $('tunnelStartBtn').disabled = true;
         $('tunnelStopBtn').disabled = false;
@@ -303,13 +466,14 @@
       } catch (err) {
         $('tunnelMsg').textContent = '启动失败：' + err.message;
         $('tunnelMsg').className = 'error';
+        await loadTunnelStatus();
       }
     }
 
     async function stopTunnel() {
       try {
         await api('/api/tunnel/stop', { method: 'POST' });
-        $('tunnelMsg').textContent = '已停止';
+        $('tunnelMsg').textContent = '已停止（ip-auto-route 已清理）';
         $('tunnelMsg').className = 'ok';
       } catch (err) {
         $('tunnelMsg').textContent = '停止失败：' + err.message;
@@ -364,8 +528,6 @@
       }
     });
 
-    // 启动时探测鉴权模式：未设置管理员密码则免登录，直接进入面板；
-    // 已有有效会话（HttpOnly Cookie）时也直接进入面板，避免刷新后回到登录页。
     (async function bootstrap() {
       try {
         const r = await fetch('/api/auth-mode', { credentials: 'same-origin' });
@@ -377,7 +539,7 @@
         await api('/api/tunnel/status');
         await enterApp();
       } catch (_) {
-        // api() 在 401 时已切到登录页；探测失败则保持登录页，由用户尝试登录
+        // api() 在 401 时已切到登录页
       }
     })();
 
@@ -413,6 +575,8 @@
     });
 
     function collectSettings() {
+      const numList = (v) => v.split(',').map((x) => Number(x.trim())).filter((x) => Number.isInteger(x) && x > 0);
+      const strList = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
       return {
         proxy: $('proxy').value || null,
         api_hosts: $('apiHosts').value.split('\n').map((x) => x.trim()).filter(Boolean),
@@ -428,6 +592,21 @@
         tunnel_dns_warp: $('tunnelDnsWarp').value.split(',').map((x) => x.trim()).filter(Boolean),
         tunnel_dns_hijack_bind: $('tunnelDnsHijack').value || '',
         tunnel_sniff: $('tunnelSniff').value !== 'false',
+        tunnel_fakeip_enabled: $('tunnelFakeipEnabled').checked,
+        tunnel_fakeip_range_v4: $('tunnelFakeipV4').value.trim() || '198.18.0.0/15',
+        tunnel_fakeip_range_v6: $('tunnelFakeipV6').value.trim(),
+        proxy_route_enabled: $('proxyRouteEnabled').checked,
+        proxy_ipv6: $('proxyIpv6').checked,
+        proxy_dns_hijack: $('proxyDnsHijack').checked,
+        proxy_fakeip_ping: $('proxyFakeipPing').checked,
+        proxy_bypass_type: $('proxyBypassType').value || 'cgroup',
+        proxy_primary_gid: Number($('proxyPrimaryGid').value) || 0,
+        proxy_bypass_gid: numList($('proxyBypassGid').value),
+        proxy_bypass_uid: numList($('proxyBypassUid').value),
+        proxy_bypass_cgroup: strList($('proxyBypassCgroup').value),
+        proxy_so_mark: $('proxySoMark').value.trim(),
+        proxy_lan_proxy: $('proxyLanProxy').value === 'true',
+        proxy_lan_interface: strList($('proxyLanInterface').value),
       };
     }
 
@@ -435,16 +614,22 @@
       await api('/api/settings', { method: 'PUT', body: JSON.stringify(collectSettings()) });
     }
 
-    $('saveSettingsBtn').addEventListener('click', async () => {
-      try {
-        await saveSettings();
-        $('settingsMsg').textContent = '已保存';
-        $('settingsMsg').className = 'ok';
-      } catch (err) {
-        $('settingsMsg').textContent = '保存失败：' + err.message;
-        $('settingsMsg').className = 'error';
-      }
-    });
+    for (const [btn, msg] of [
+      ['saveSettingsBtn', 'settingsMsg'],
+      ['saveSettingsBtn2', 'settingsMsg2'],
+      ['saveSettingsBtn3', 'settingsMsg3'],
+    ]) {
+      $(btn).addEventListener('click', async () => {
+        try {
+          await saveSettings();
+          $(msg).textContent = '已保存';
+          $(msg).className = 'ok';
+        } catch (err) {
+          $(msg).textContent = '保存失败：' + err.message;
+          $(msg).className = 'error';
+        }
+      });
+    }
 
     $('logoutBtn').addEventListener('click', async () => {
       await api('/api/logout', { method: 'POST' });
@@ -452,7 +637,6 @@
       const r = await fetch('/api/auth-mode', { credentials: 'same-origin' });
       const mode = r.ok ? await r.json() : { auth_required: true };
       if (!mode.auth_required) {
-        // 免登录模式没有会话概念，仅刷新数据
         await Promise.all([loadSettings(), loadConfigs(), loadEndpoints(), loadTunnelStatus()]);
         startEvents();
       } else {

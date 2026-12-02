@@ -17,7 +17,7 @@
 //!
 //! 决策顺序：域名规则 → 规则集域名匹配 → IP 规则 → 规则集 IP 匹配 → MATCH → 默认策略。
 
-use crate::Policy;
+use crate::client::Policy;
 use anyhow::{bail, Context, Result};
 use ipnet::IpNet;
 use std::net::IpAddr;

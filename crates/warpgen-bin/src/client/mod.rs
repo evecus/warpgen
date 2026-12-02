@@ -6,6 +6,10 @@
 //! - [`router`]：分流规则（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / MATCH）
 //! - [`dns`]：DNS 解析器（UDP 上游 + 缓存，按出站绑定 direct/warp 双上游）
 //!   与 53 端口劫持（按路由选上游；block 域名返回空 NOERROR）
+//! - [`fakeip`]：Fake-IP 池（启用后 warp 出站域名在 DNS 劫持里返回假地址，
+//!   入站对 fakeip 目标反查域名、强制 warp 出站）
+//! - [`sockopt`]：出站 socket 统一创建 + SO_MARK 打标（mark 防回环必需，
+//!   参考 ant 的 `app/sockopt.rs`）
 //!
 //! ```text
 //! mixed / tproxy 入站
@@ -14,12 +18,15 @@
 //!        └─ warp 出站（tunnel_protocol: wireguard = warpgen-wg（smoltcp + boringtun）
 //!           / masque = warpgen-masque（smoltcp + CONNECT-IP over QUIC））
 //! ```
+#![allow(dead_code)] // 原 warpgen-client 的库 API；并入 bin 后部分导出项当前未消费
 
 pub mod dns;
+pub mod fakeip;
 pub mod inbound;
 pub mod outbound;
 pub mod router;
 pub mod sniff;
+pub mod sockopt;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -89,6 +96,16 @@ pub struct ClientConfig {
     /// DNS 劫持监听（UDP），如 `127.0.0.1:5353`；tproxy 场景可配合 iptables 把 53 转进来。
     #[serde(default)]
     pub dns_hijack_bind: Option<String>,
+    /// Fake-IP 开关：启用后 warp 出站域名在 DNS 劫持里返回假地址
+    /// （需要 dns_hijack_bind；入站对 fakeip 目标反查域名并强制 warp 出站）。
+    #[serde(default)]
+    pub fakeip_enable: bool,
+    /// Fake-IP v4 网段（如 `198.18.0.0/15`；fakeip_enable 时至少给 v4/v6 之一）。
+    #[serde(default)]
+    pub fakeip_range_v4: Option<String>,
+    /// Fake-IP v6 网段（如 `fc00::/18`）。
+    #[serde(default)]
+    pub fakeip_range_v6: Option<String>,
     /// 协议嗅探（TLS SNI / HTTP Host / QUIC SNI），默认开启。
     #[serde(default = "default_true")]
     pub sniff: bool,
@@ -163,12 +180,24 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut joins = Vec::new();
+
+    // Fake-IP 池：仅在有 DNS 劫持监听时有意义（其他入站的 fakeip 目标同样能反查）。
+    let fakeip = if config.fakeip_enable {
+        Some(Arc::new(fakeip::FakeIpPool::new(
+            config.fakeip_range_v4.as_deref(),
+            config.fakeip_range_v6.as_deref(),
+        )?))
+    } else {
+        None
+    };
+
     let ctx = inbound::Ctx {
         manager: manager.clone(),
         router: router.clone(),
         dns_direct,
         dns_warp,
         sniff: config.sniff,
+        fakeip: fakeip.clone(),
     };
 
     if let Some(bind) = &config.mixed_bind {
@@ -202,6 +231,7 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
             direct: ctx.dns_direct.clone(),
             warp: ctx.dns_warp.clone(),
             warp_dialer: warp_dialer.clone(),
+            fakeip: fakeip.clone(),
         };
         let shutdown = shutdown_rx.clone();
         joins.push(tokio::spawn(async move {

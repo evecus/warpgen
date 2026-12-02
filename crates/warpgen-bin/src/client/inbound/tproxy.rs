@@ -7,8 +7,8 @@
 //! TPROXY 规则把流量转进来。
 
 use super::Ctx;
-use crate::outbound::relay;
-use crate::Policy;
+use crate::client::outbound::relay;
+use crate::client::Policy;
 use anyhow::{Context, Result};
 use etherparse::PacketBuilder;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -106,14 +106,29 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, ctx: Ctx) -> Result
     tracing::debug!("tproxy tcp {} -> {}", peer, dest);
 
     // 目标是 IP：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
-    let domain = super::peek_sniff_tcp(&mut stream, ctx.sniff).await;
+    let mut domain = super::peek_sniff_tcp(&mut stream, ctx.sniff).await;
     if let Some(d) = &domain {
         tracing::debug!("tproxy tcp sniff {dest} -> {d}");
     }
-    let policy = ctx
-        .router
-        .decide(domain.as_deref(), dest.ip().to_canonical())
-        .await;
+    // Fake-IP 目标：反查域名，强制 warp 出站（真实 IP 经代理 DNS 解析）。
+    let fakeip_hit = ctx
+        .fakeip
+        .as_ref()
+        .map(|p| p.contains(dest.ip().to_canonical()))
+        .unwrap_or(false);
+    let dest = if let Some((real, d)) = super::resolve_fakeip(&ctx, dest).await {
+        domain = Some(d);
+        real
+    } else {
+        dest
+    };
+    let policy = if fakeip_hit {
+        Policy::Warp
+    } else {
+        ctx.router
+            .decide(domain.as_deref(), dest.ip().to_canonical())
+            .await
+    };
     if policy == Policy::Block {
         tracing::debug!("tproxy tcp block {dest} ({:?})", domain);
         return Ok(());
@@ -214,15 +229,30 @@ async fn udp_session_worker(
         None => return Ok(()),
     };
     // UDP 嗅探：QUIC Initial SNI 用于分流；DNS 查询仅记录（劫持走 dns_hijack 监听）。
-    let sniffed = crate::sniff::sniff_udp_ex(&first, ctx.sniff, true);
-    let domain = sniffed.domain;
+    let sniffed = crate::client::sniff::sniff_udp_ex(&first, ctx.sniff, true);
+    let mut domain = sniffed.domain;
     if sniffed.dns || dest.port() == 53 {
         tracing::debug!("tproxy udp dns {peer} -> {dest} ({:?})", domain);
     }
-    let policy = ctx
-        .router
-        .decide(domain.as_deref(), dest.ip().to_canonical())
-        .await;
+    // Fake-IP 目标：反查域名，强制 warp 出站（真实 IP 经代理 DNS 解析）。
+    let fakeip_hit = ctx
+        .fakeip
+        .as_ref()
+        .map(|p| p.contains(dest.ip().to_canonical()))
+        .unwrap_or(false);
+    let dest = if let Some((real, d)) = super::resolve_fakeip(&ctx, dest).await {
+        domain = Some(d);
+        real
+    } else {
+        dest
+    };
+    let policy = if fakeip_hit {
+        Policy::Warp
+    } else {
+        ctx.router
+            .decide(domain.as_deref(), dest.ip().to_canonical())
+            .await
+    };
     if policy == Policy::Block {
         tracing::debug!("tproxy udp block {dest} ({:?})", domain);
         return Ok(());

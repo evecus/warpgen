@@ -1,8 +1,8 @@
 //! mixed 入站：自动探测 HTTP CONNECT + SOCKS4/4a/5（TCP + SOCKS5 UDP ASSOCIATE）。
 
 use super::{decide_and_resolve, peek_sniff_tcp, Ctx};
-use crate::outbound::{relay, UdpSession};
-use crate::Policy;
+use crate::client::outbound::{relay, UdpSession};
+use crate::client::Policy;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -155,13 +155,30 @@ async fn decide_with_sniff(
         Some(ip) => ip,
         None => return decide_and_resolve(ctx, host, port, None).await,
     };
+    // Fake-IP 目标：反查域名，强制 warp 出站（真实 IP 经代理 DNS 解析）。
+    let fakeip_hit = ctx
+        .fakeip
+        .as_ref()
+        .map(|p| p.contains(ip.to_canonical()))
+        .unwrap_or(false);
+    if fakeip_hit {
+        if let Some((dest, domain)) =
+            super::resolve_fakeip(ctx, SocketAddr::new(ip, port)).await
+        {
+            return Ok((Policy::Warp, Some(dest), Some(domain)));
+        }
+    }
     // IP 直连目标：嗅探首包拿域名（TLS SNI / HTTP Host）参与分流。
     let mut domain = None;
     if let Some(sniffed) = peek_sniff_tcp(stream, ctx.sniff).await {
         tracing::debug!("sniff {} -> {sniffed}", ip);
         domain = Some(sniffed);
     }
-    let policy = ctx.router.decide(domain.as_deref(), ip.to_canonical()).await;
+    let policy = if fakeip_hit {
+        Policy::Warp
+    } else {
+        ctx.router.decide(domain.as_deref(), ip.to_canonical()).await
+    };
     let dest = SocketAddr::new(ip, port);
     Ok((policy, (policy != Policy::Block).then_some(dest), domain))
 }

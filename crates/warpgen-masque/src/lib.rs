@@ -62,6 +62,8 @@ pub struct MasqueConfig {
     pub mtu: Option<u32>,
     /// 语义对齐 WG persistent keepalive：session task 的最小驱动间隔（秒）。
     pub keepalive: Option<u16>,
+    /// endpoint UDP socket 的 SO_MARK（mark 防回环；None/0 = 不打标）。
+    pub so_mark: Option<u32>,
 }
 
 impl MasqueConfig {
@@ -100,6 +102,7 @@ impl MasqueConfig {
             sni,
             mtu: value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32),
             keepalive: None,
+            so_mark: None,
         })
     }
 }
@@ -109,6 +112,22 @@ pub struct MasqueOutbound {
     stack: StackHandle,
     local_v4: Option<IpAddr>,
     local_v6: Option<IpAddr>,
+}
+
+/// 创建 endpoint UDP socket；`so_mark` 非 0 时在 bind 前打 SO_MARK
+/// （mark 防回环：打标须先于任何路由决策）。
+fn bind_marked_udp(bind: SocketAddr, so_mark: Option<u32>) -> Result<tokio::net::UdpSocket> {
+    let domain = if bind.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+    #[cfg(target_os = "linux")]
+    if let Some(mark) = so_mark.filter(|m| *m != 0) {
+        sock.set_mark(mark).with_context(|| format!("SO_MARK {mark}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = so_mark;
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind.into()).with_context(|| format!("udp bind {bind}"))?;
+    Ok(tokio::net::UdpSocket::from_std(sock.into())?)
 }
 
 impl MasqueOutbound {
@@ -128,8 +147,7 @@ impl MasqueOutbound {
         } else {
             SocketAddr::from(([0u16; 8], 0))
         };
-        let udp = tokio::net::UdpSocket::bind(bind)
-            .await
+        let udp = bind_marked_udp(bind, cfg.so_mark)
             .context("masque: bind endpoint udp socket")?;
         udp.connect(endpoint).await.context("masque: connect endpoint")?;
 

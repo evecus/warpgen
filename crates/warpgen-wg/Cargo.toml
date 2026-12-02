@@ -9,6 +9,7 @@ rust-version.workspace = true
 anyhow = "1"
 base64 = "0.22"
 boringtun = { version = "0.7", default-features = false }
+socket2 = { version = "0.5", features = ["all"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

@@ -26,6 +26,10 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 use warpgen_core::{RegisterOptions, register};
 use warpgen_scan::{ProbeIdentity, ScanEvent, SearchOptions, Verifier, search as run_search};
 
+/// WARP 客户端运行时（原 warpgen-client crate，已并入本 crate）：
+/// inbound（mixed/tproxy）+ outbound（direct/warp）+ router/dns/fakeip/sockopt。
+mod client;
+
 #[derive(Debug, Clone, Serialize)]
 struct JobEvent {
     job_id: String,
@@ -52,6 +56,36 @@ struct RuntimeSettings {
     tunnel_dns_hijack_bind: String,
     tunnel_sniff: bool,
     tunnel_protocol: String,
+    /// Fake-IP：warp 出站域名在 DNS 劫持里返回假地址。
+    tunnel_fakeip_enabled: bool,
+    /// Fake-IP v4 网段（如 `198.18.0.0/15`）。
+    tunnel_fakeip_range_v4: String,
+    /// Fake-IP v6 网段（如 `fc00::/18`，可选）。
+    tunnel_fakeip_range_v6: String,
+    /// ip-auto-route（nftables tproxy 全局劫持）开关。
+    proxy_route_enabled: bool,
+    /// ip-auto-route：同时生成 IPv6 规则。
+    proxy_ipv6: bool,
+    /// ip-auto-route：把 53 redirect 到 DNS 劫持监听端口。
+    proxy_dns_hijack: bool,
+    /// ip-auto-route：fakeip 网段 ICMP echo redirect（可 ping 通 fakeip）。
+    proxy_fakeip_ping: bool,
+    /// ip-auto-route 防回环机制：cgroup（默认）/ gid / mark。
+    proxy_bypass_type: String,
+    /// bypass-type=gid 时的有效 GID（0 = 沿用当前 egid）。
+    proxy_primary_gid: u32,
+    /// 进程出站 SO_MARK（空 = 默认 255；不得与劫持 fwmark 0x80/0xff 同值）。
+    proxy_so_mark: String,
+    /// 额外放行的 GID 列表。
+    proxy_bypass_gid: Vec<u32>,
+    /// 额外放行的 UID 列表。
+    proxy_bypass_uid: Vec<u32>,
+    /// 额外放行的 cgroup 路径列表。
+    proxy_bypass_cgroup: Vec<String>,
+    /// ip-auto-route：劫持 LAN 侧流量。
+    proxy_lan_proxy: bool,
+    /// LAN 入口网卡列表。
+    proxy_lan_interface: Vec<String>,
 }
 
 impl Default for RuntimeSettings {
@@ -74,6 +108,21 @@ impl Default for RuntimeSettings {
             tunnel_dns_hijack_bind: String::new(),
             tunnel_sniff: true,
             tunnel_protocol: "wireguard".into(),
+            tunnel_fakeip_enabled: false,
+            tunnel_fakeip_range_v4: "198.18.0.0/15".into(),
+            tunnel_fakeip_range_v6: String::new(),
+            proxy_route_enabled: false,
+            proxy_ipv6: false,
+            proxy_dns_hijack: true,
+            proxy_fakeip_ping: true,
+            proxy_bypass_type: "cgroup".into(),
+            proxy_primary_gid: 0,
+            proxy_so_mark: String::new(),
+            proxy_bypass_gid: Vec::new(),
+            proxy_bypass_uid: Vec::new(),
+            proxy_bypass_cgroup: Vec::new(),
+            proxy_lan_proxy: false,
+            proxy_lan_interface: Vec::new(),
         }
     }
 }
@@ -92,9 +141,97 @@ struct AppState {
 /// 运行中的隧道（warpgen-client 句柄）+ 展示信息。
 #[derive(Default)]
 struct TunnelState {
-    handle: Option<warpgen_client::ClientHandle>,
+    handle: Option<client::ClientHandle>,
     config_name: Option<String>,
     started_at: Option<String>,
+    /// ip-auto-route RAII guard（nftables + 策略路由），drop 时完整清理。
+    iproute: Option<warpgen_iproute::Guard>,
+}
+
+/// 由面板设置构造 ip-auto-route 配置。
+fn build_iproute_config(s: &RuntimeSettings) -> warpgen_iproute::Config {
+    let port_of = |bind: &str| -> u16 {
+        bind.trim()
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let trim_opt = |v: &str| -> Option<String> {
+        let t = v.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    warpgen_iproute::Config {
+        tproxy_port: port_of(&s.tunnel_tproxy_bind),
+        ipv6: s.proxy_ipv6,
+        dns_hijack: s.proxy_dns_hijack,
+        dns_port: port_of(&s.tunnel_dns_hijack_bind),
+        fakeip_v4: trim_opt(&s.tunnel_fakeip_range_v4),
+        fakeip_v6: trim_opt(&s.tunnel_fakeip_range_v6),
+        fakeip_ping: s.proxy_fakeip_ping,
+        bypass_type: trim_opt(&s.proxy_bypass_type),
+        bypass_gid: s.proxy_bypass_gid.clone(),
+        bypass_uid: s.proxy_bypass_uid.clone(),
+        bypass_cgroup: s.proxy_bypass_cgroup.clone(),
+        cgroup_name: None,
+        cgroup_id: None,
+        primary_gid: (s.proxy_primary_gid != 0).then_some(s.proxy_primary_gid),
+        mark: parse_so_mark(&s.proxy_so_mark),
+        lan_proxy: s.proxy_lan_proxy,
+        lan_interface: s.proxy_lan_interface.clone(),
+        lan_bypass_ip: Vec::new(),
+        lan_bypass_mac: Vec::new(),
+        router_proxy: None,
+    }
+}
+
+/// 解析面板 SO_MARK 输入：空 = None（用默认 255）；`0x` 前缀按十六进制，否则十进制。
+fn parse_so_mark(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(h, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+/// 面板保存设置时的代理配置校验。
+fn validate_proxy_settings(s: &RuntimeSettings) -> Result<(), String> {
+    match s.proxy_bypass_type.trim().to_ascii_lowercase().as_str() {
+        "" | "cgroup" | "gid" | "mark" => {}
+        other => return Err(format!("防回环类型 `{other}` 无效（可选 cgroup | gid | mark）")),
+    }
+    if s.tunnel_fakeip_enabled {
+        client::fakeip::FakeIpPool::new(
+            Some(s.tunnel_fakeip_range_v4.trim()).filter(|v| !v.is_empty()),
+            Some(s.tunnel_fakeip_range_v6.trim()).filter(|v| !v.is_empty()),
+        )
+        .map_err(|e| format!("Fake-IP 配置错误：{e}"))?;
+    }
+    if let Some(m) = parse_so_mark(&s.proxy_so_mark) {
+        if m & 0xff == 0x80 {
+            return Err(
+                "SO_MARK 不得与劫持 fwmark 0x80（位窗 0x80/0xff）同值，否则进程自身流量会回环；留空使用默认 255，或选位窗外的值（如 0x100）"
+                    .into(),
+            );
+        }
+    } else if !s.proxy_so_mark.trim().is_empty() {
+        return Err("SO_MARK 必须是十进制整数或 0x 开头的十六进制整数".into());
+    }
+    if s.proxy_route_enabled {
+        if s.tunnel_tproxy_bind.trim().is_empty() {
+            return Err("启用代理配置（ip-auto-route）需要先在路由配置页填写 tproxy 监听".into());
+        }
+        if s.proxy_dns_hijack && s.tunnel_dns_hijack_bind.trim().is_empty() {
+            return Err("启用 53 端口 DNS 劫持需要先在路由配置页填写 DNS 劫持监听".into());
+        }
+        if s.proxy_lan_proxy && s.proxy_lan_interface.iter().all(|v| v.trim().is_empty()) {
+            return Err("启用 LAN 劫持需要填写至少一个 LAN 入口网卡".into());
+        }
+    }
+    Ok(())
 }
 
 fn now_str() -> String {
@@ -223,6 +360,65 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<RuntimeSettings> {
                 settings.tunnel_protocol =
                     serde_json::from_str(&value).unwrap_or(settings.tunnel_protocol)
             }
+            "tunnel_fakeip_enabled" => {
+                settings.tunnel_fakeip_enabled =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_fakeip_enabled)
+            }
+            "tunnel_fakeip_range_v4" => {
+                settings.tunnel_fakeip_range_v4 =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_fakeip_range_v4)
+            }
+            "tunnel_fakeip_range_v6" => {
+                settings.tunnel_fakeip_range_v6 =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_fakeip_range_v6)
+            }
+            "proxy_route_enabled" => {
+                settings.proxy_route_enabled =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_route_enabled)
+            }
+            "proxy_ipv6" => {
+                settings.proxy_ipv6 = serde_json::from_str(&value).unwrap_or(settings.proxy_ipv6)
+            }
+            "proxy_dns_hijack" => {
+                settings.proxy_dns_hijack =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_dns_hijack)
+            }
+            "proxy_fakeip_ping" => {
+                settings.proxy_fakeip_ping =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_fakeip_ping)
+            }
+            "proxy_bypass_type" => {
+                settings.proxy_bypass_type =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_bypass_type)
+            }
+            "proxy_primary_gid" => {
+                settings.proxy_primary_gid =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_primary_gid)
+            }
+            "proxy_so_mark" => {
+                settings.proxy_so_mark =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_so_mark)
+            }
+            "proxy_bypass_gid" => {
+                settings.proxy_bypass_gid =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_bypass_gid)
+            }
+            "proxy_bypass_uid" => {
+                settings.proxy_bypass_uid =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_bypass_uid)
+            }
+            "proxy_bypass_cgroup" => {
+                settings.proxy_bypass_cgroup =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_bypass_cgroup)
+            }
+            "proxy_lan_proxy" => {
+                settings.proxy_lan_proxy =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_lan_proxy)
+            }
+            "proxy_lan_interface" => {
+                settings.proxy_lan_interface =
+                    serde_json::from_str(&value).unwrap_or(settings.proxy_lan_interface)
+            }
             "data_key" => {} // 加密密钥由 resolve_data_key 单独处理，不进 settings 内存结构
             _ => {}
         }
@@ -269,6 +465,63 @@ async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow:
         (
             "tunnel_protocol",
             serde_json::to_string(&settings.tunnel_protocol)?,
+        ),
+        (
+            "tunnel_fakeip_enabled",
+            serde_json::to_string(&settings.tunnel_fakeip_enabled)?,
+        ),
+        (
+            "tunnel_fakeip_range_v4",
+            serde_json::to_string(&settings.tunnel_fakeip_range_v4)?,
+        ),
+        (
+            "tunnel_fakeip_range_v6",
+            serde_json::to_string(&settings.tunnel_fakeip_range_v6)?,
+        ),
+        (
+            "proxy_route_enabled",
+            serde_json::to_string(&settings.proxy_route_enabled)?,
+        ),
+        ("proxy_ipv6", serde_json::to_string(&settings.proxy_ipv6)?),
+        (
+            "proxy_dns_hijack",
+            serde_json::to_string(&settings.proxy_dns_hijack)?,
+        ),
+        (
+            "proxy_fakeip_ping",
+            serde_json::to_string(&settings.proxy_fakeip_ping)?,
+        ),
+        (
+            "proxy_bypass_type",
+            serde_json::to_string(&settings.proxy_bypass_type)?,
+        ),
+        (
+            "proxy_primary_gid",
+            serde_json::to_string(&settings.proxy_primary_gid)?,
+        ),
+        (
+            "proxy_so_mark",
+            serde_json::to_string(&settings.proxy_so_mark)?,
+        ),
+        (
+            "proxy_bypass_gid",
+            serde_json::to_string(&settings.proxy_bypass_gid)?,
+        ),
+        (
+            "proxy_bypass_uid",
+            serde_json::to_string(&settings.proxy_bypass_uid)?,
+        ),
+        (
+            "proxy_bypass_cgroup",
+            serde_json::to_string(&settings.proxy_bypass_cgroup)?,
+        ),
+        (
+            "proxy_lan_proxy",
+            serde_json::to_string(&settings.proxy_lan_proxy)?,
+        ),
+        (
+            "proxy_lan_interface",
+            serde_json::to_string(&settings.proxy_lan_interface)?,
         ),
     ];
     for (key, value) in entries {
@@ -822,6 +1075,21 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "tunnel_dns_hijack_bind": settings.tunnel_dns_hijack_bind,
         "tunnel_sniff": settings.tunnel_sniff,
         "tunnel_protocol": settings.tunnel_protocol,
+        "tunnel_fakeip_enabled": settings.tunnel_fakeip_enabled,
+        "tunnel_fakeip_range_v4": settings.tunnel_fakeip_range_v4,
+        "tunnel_fakeip_range_v6": settings.tunnel_fakeip_range_v6,
+        "proxy_route_enabled": settings.proxy_route_enabled,
+        "proxy_ipv6": settings.proxy_ipv6,
+        "proxy_dns_hijack": settings.proxy_dns_hijack,
+        "proxy_fakeip_ping": settings.proxy_fakeip_ping,
+        "proxy_bypass_type": settings.proxy_bypass_type,
+        "proxy_primary_gid": settings.proxy_primary_gid,
+        "proxy_so_mark": settings.proxy_so_mark,
+        "proxy_bypass_gid": settings.proxy_bypass_gid,
+        "proxy_bypass_uid": settings.proxy_bypass_uid,
+        "proxy_bypass_cgroup": settings.proxy_bypass_cgroup,
+        "proxy_lan_proxy": settings.proxy_lan_proxy,
+        "proxy_lan_interface": settings.proxy_lan_interface,
     }))
     .into_response()
 }
@@ -830,11 +1098,15 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(body): Json<RuntimeSettings>,
 ) -> Response {
-    if warpgen_client::outbound::warp::TunnelProtocol::parse(&body.tunnel_protocol).is_err() {
+    if client::outbound::warp::TunnelProtocol::parse(&body.tunnel_protocol).is_err() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid tunnel_protocol"}))).into_response();
     }
     if body.scan_ports.contains(&0) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid port"}))).into_response();
+    }
+    // 代理配置校验。
+    if let Err(e) = validate_proxy_settings(&body) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response();
     }
     let mut settings = state.settings.write().await;
     *settings = body.clone();
@@ -908,12 +1180,12 @@ async fn start_tunnel_core(
         return Err((StatusCode::CONFLICT, "tunnel already running".to_string()));
     }
     let settings_pre = state.settings.read().await.clone();
-    let protocol = warpgen_client::outbound::warp::TunnelProtocol::parse(&settings_pre.tunnel_protocol)
+    let protocol = client::outbound::warp::TunnelProtocol::parse(&settings_pre.tunnel_protocol)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     // wireguard 用 singbox_json，masque 用 masque_json（生成时两份并存）。
     let json_column = match protocol {
-        warpgen_client::outbound::warp::TunnelProtocol::WireGuard => "singbox_json",
-        warpgen_client::outbound::warp::TunnelProtocol::Masque => "masque_json",
+        client::outbound::warp::TunnelProtocol::WireGuard => "singbox_json",
+        client::outbound::warp::TunnelProtocol::Masque => "masque_json",
     };
     let row = sqlx::query(&format!(
         "SELECT name, {json_column} AS tunnel_json FROM configs WHERE id = ?"
@@ -947,7 +1219,7 @@ async fn start_tunnel_core(
     }
 
     let settings = state.settings.read().await.clone();
-    let cfg = warpgen_client::ClientConfig {
+    let cfg = client::ClientConfig {
         warp: Some(warp),
         tunnel_protocol: Some(protocol.as_str().to_string()),
         mixed_bind: Some(settings.tunnel_mixed_bind.clone()).filter(|s| !s.is_empty()),
@@ -958,11 +1230,41 @@ async fn start_tunnel_core(
         dns_warp: settings.tunnel_dns_warp.clone(),
         dns_hijack_bind: Some(settings.tunnel_dns_hijack_bind.clone()).filter(|s| !s.is_empty()),
         sniff: settings.tunnel_sniff,
+        fakeip_enable: settings.tunnel_fakeip_enabled,
+        fakeip_range_v4: Some(settings.tunnel_fakeip_range_v4.clone()).filter(|s| !s.trim().is_empty()),
+        fakeip_range_v6: Some(settings.tunnel_fakeip_range_v6.clone()).filter(|s| !s.trim().is_empty()),
         base_dir: None,
     };
 
-    match warpgen_client::start(cfg).await {
+    // ip-auto-route 防回环 bypass-type=gid：必须在任何 socket 创建前固定 egid。
+    if settings.proxy_route_enabled {
+        let iproute_cfg = build_iproute_config(&settings);
+        warpgen_iproute::early_prepare(&iproute_cfg)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("ip-auto-route 前置准备失败: {e:#}")))?;
+        // 进程出站统一 SO_MARK（参考 ant sockopt）：mark 防回环必需；cgroup/gid
+        // 下无害（默认 255 在劫持 fwmark 位窗外），兜底 apply 时降级 mark。
+        // 必须先于任何出站 socket 创建（隧道 / DNS / direct 都在 start 里建）。
+        let so_mark = warpgen_iproute::resolve_so_mark(&iproute_cfg)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("ip-auto-route 配置错误: {e:#}")))?;
+        client::sockopt::set_fwmark(so_mark);
+    }
+
+    match client::start(cfg).await {
         Ok(handle) => {
+            // 监听就绪后再装防火墙/策略路由；失败回滚整个启动（tproxy 没有规则可独立工作）。
+            if settings.proxy_route_enabled {
+                let iproute_cfg = build_iproute_config(&settings);
+                match warpgen_iproute::apply(&iproute_cfg) {
+                    Ok(guard) => st.iproute = Some(guard),
+                    Err(e) => {
+                        handle.stop().await;
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("ip-auto-route 应用失败: {e:#}"),
+                        ));
+                    }
+                }
+            }
             st.handle = Some(handle);
             st.config_name = Some(name);
             st.started_at = Some(now_str());
@@ -988,6 +1290,10 @@ async fn tunnel_start(
 
 async fn tunnel_stop(State(state): State<AppState>) -> Response {
     let mut st = state.tunnel.write().await;
+    // 先摘掉 ip-auto-route guard（drop 即清理 nftables/策略路由/sysctl），再停隧道。
+    if let Some(guard) = st.iproute.take() {
+        drop(guard);
+    }
     if let Some(handle) = st.handle.take() {
         handle.stop().await;
     }
@@ -1009,6 +1315,7 @@ async fn tunnel_status(State(state): State<AppState>) -> Response {
         "config_name": st.config_name,
         "started_at": st.started_at,
         "policy": policy,
+        "proxy_route": st.iproute.is_some() && st.handle.is_some(),
     }))
     .into_response()
 }

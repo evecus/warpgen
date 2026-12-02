@@ -3,7 +3,7 @@
 pub mod direct;
 pub mod warp;
 
-use crate::Policy;
+use crate::client::Policy;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::net::SocketAddr;

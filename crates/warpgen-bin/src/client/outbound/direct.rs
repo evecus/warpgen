@@ -1,6 +1,8 @@
-//! 直连出站：原生 TcpStream / UdpSocket。
+//! 直连出站：原生 TcpStream / UdpSocket（经 [`crate::client::sockopt`] 统一创建，
+//! mark 防回环时打 SO_MARK）。
 
 use super::{BoxedStream, OutboundDialer, UdpSession};
+use crate::client::sockopt;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::net::SocketAddr;
@@ -12,14 +14,14 @@ pub struct DirectOutbound;
 #[async_trait]
 impl OutboundDialer for DirectOutbound {
     async fn dial_tcp(&self, addr: SocketAddr, _host_hint: Option<&str>) -> Result<BoxedStream> {
-        let s = tokio::net::TcpStream::connect(addr).await?;
+        let s = sockopt::connect_tcp(addr).await?;
         s.set_nodelay(true)?;
         Ok(Box::new(s))
     }
 
     async fn dial_udp(&self, _local_hint: Option<SocketAddr>) -> Result<Box<dyn UdpSession>> {
-        let sock = UdpSocket::bind("0.0.0.0:0").await?;
-        Ok(Box::new(DirectUdpSession { sock: Arc::new(sock) }))
+        let sock = Arc::new(sockopt::bind_udp("0.0.0.0:0".parse().unwrap()).await?);
+        Ok(Box::new(DirectUdpSession { sock }))
     }
 }
 

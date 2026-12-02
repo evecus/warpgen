@@ -8,8 +8,8 @@
 //! - warp 出站的域名 → 代理 DNS（查询经 WARP 隧道发出）；
 //! - block 出站的域名（53 劫持收到查询时）→ 返回空 NOERROR 响应（`rcode://success` 语义）。
 
-use crate::outbound::OutboundDialer;
-use crate::Policy;
+use crate::client::outbound::OutboundDialer;
+use crate::client::Policy;
 use anyhow::{Context, Result};
 use rand::Rng;
 use std::collections::HashMap;
@@ -273,6 +273,33 @@ fn parse_question_host(msg: &[u8]) -> Option<String> {
     (!labels.is_empty()).then(|| labels.join("."))
 }
 
+/// 第一个 question 的类型（1=A，28=AAAA）。
+fn parse_question_qtype(msg: &[u8]) -> Option<u16> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut i = 12usize;
+    loop {
+        let len = *msg.get(i)? as usize;
+        if len & 0xC0 == 0xC0 {
+            break;
+        }
+        if len == 0 {
+            break;
+        }
+        i += 1 + len;
+    }
+    i += 1; // 结尾 0
+    if i + 2 > msg.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([msg[i], msg[i + 1]]))
+}
+
 /// `rcode://success` 语义：复制原查询，置 QR + RA，RCODE=0，答案段为空。
 fn build_empty_success(query: &[u8]) -> Vec<u8> {
     let mut out = query.to_vec();
@@ -283,6 +310,66 @@ fn build_empty_success(query: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 地址族 → 查询类型（A=1 / AAAA=28）。
+fn ip_qtype(ip: &IpAddr) -> u16 {
+    match ip {
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) => 28,
+    }
+}
+
+/// Fake-IP 应答：保留 header + question，追加一条 A/AAAA 记录指向假地址
+fn build_fakeip_response(query: &[u8], ip: IpAddr) -> Vec<u8> {
+    // 找到 question 段结束位置（域名 + 4 字节 type/class）。
+    let end = {
+        let mut i = 12usize;
+        loop {
+            match query.get(i) {
+                None => return build_empty_success(query),
+                Some(0) => {
+                    i += 1;
+                    break;
+                }
+                Some(len) if len & 0xC0 == 0xC0 => {
+                    i += 2;
+                    break;
+                }
+                Some(len) => i += 1 + *len as usize,
+            }
+        }
+        i + 4
+    };
+    if end > query.len() {
+        return build_empty_success(query);
+    }
+    let mut out = query[..end.min(query.len())].to_vec();
+    if out.len() < 12 {
+        return build_empty_success(query);
+    }
+    // QR + RA + RD，RCODE=0。
+    out[2] |= 0x80;
+    out[3] = (out[3] & 0x7F) | 0x80;
+    out[5] = 1; // QDCOUNT = 1
+    out[6] = 0;
+    out[7] = 1; // ANCOUNT = 1
+    out[8] = 0;
+    out[9] = 0; // NSCOUNT = 0
+    out[10] = 0;
+    out[11] = 0; // ARCOUNT = 0
+
+    let (rtype, rdata): (u16, Vec<u8>) = match ip {
+        IpAddr::V4(v) => (1, v.octets().to_vec()),
+        IpAddr::V6(v) => (28, v.octets().to_vec()),
+    };
+    out.extend_from_slice(&[0xC0, 0x0C]); // name 指针 → question
+    out.extend_from_slice(&rtype.to_be_bytes());
+    out.extend_from_slice(&[0, 1]); // class IN
+    out.extend_from_slice(&60u32.to_be_bytes()); // TTL
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(&rdata);
+    out
+}
+
 async fn query_once(server: SocketAddr, host: &str, qtype: u16) -> Result<Option<IpAddr>> {
     let query = build_query(host, qtype)?;
     let bind = if server.is_ipv4() {
@@ -290,7 +377,7 @@ async fn query_once(server: SocketAddr, host: &str, qtype: u16) -> Result<Option
     } else {
         SocketAddr::from(([0u16; 8], 0))
     };
-    let sock = tokio::net::UdpSocket::bind(bind).await?;
+    let sock = crate::client::sockopt::bind_udp(bind).await?;
     sock.connect(server).await?;
     sock.send(&query).await?;
     let mut buf = vec![0u8; 4096];
@@ -319,14 +406,16 @@ async fn query_via_once(
 // ── 53 端口劫持转发 ──────────────────────────────────────────────────────────
 
 /// 53 劫持依赖：上游与路由绑定。收到查询后按域名路由决策选路径：
-/// direct → 直连 DNS；warp → 代理 DNS（优先经 WARP 隧道发查询）；
-/// block → 返回空 NOERROR 响应（`rcode://success` 语义）。
+/// direct → 直连 DNS；warp → Fake-IP（启用时分配假地址，查询经 WARP 隧道
+/// 真实解析延迟到出站阶段）；block → 返回空 NOERROR 响应（`rcode://success` 语义）。
 pub struct DnsHijackDeps {
-    pub router: Arc<crate::router::Router>,
+    pub router: Arc<crate::client::router::Router>,
     pub direct: Arc<DnsResolver>,
     pub warp: Arc<DnsResolver>,
     /// warp 上游查询的出站（经 WARP 隧道发查询）；None 时 warp 上游也走本地 socket。
     pub warp_dialer: Option<Arc<dyn OutboundDialer>>,
+    /// Fake-IP 池（启用 fakeip 时）：warp 出站域名返回假地址。
+    pub fakeip: Option<Arc<crate::client::fakeip::FakeIpPool>>,
 }
 
 /// UDP DNS 劫持：按路由决策转发原始查询（不解包重建，保真 EDNS）。
@@ -363,6 +452,7 @@ pub async fn run_hijack_udp(
                     direct: deps.direct.clone(),
                     warp: deps.warp.clone(),
                     warp_dialer: deps.warp_dialer.clone(),
+                    fakeip: deps.fakeip.clone(),
                 };
                 tokio::spawn(async move {
                     let host = parse_question_host(&payload);
@@ -374,10 +464,32 @@ pub async fn run_hijack_udp(
                         // block 出站：空 NOERROR（RCODE=0，无记录）。
                         Policy::Block => Some(build_empty_success(&payload)),
                         Policy::Direct => forward_first(deps2.direct.servers(), &payload).await,
-                        Policy::Warp => match &deps2.warp_dialer {
-                            Some(dialer) => forward_via_first(dialer, deps2.warp.servers(), &payload).await,
-                            None => forward_first(deps2.warp.servers(), &payload).await,
-                        },
+                        Policy::Warp => {
+                            // Fake-IP：warp 出站域名返回假地址（按 qtype 选地址族）。
+                            let fake = match (&deps2.fakeip, &host) {
+                                (Some(pool), Some(h)) => {
+                                    let qtype = parse_question_qtype(&payload);
+                                    let v6 = qtype == Some(28);
+                                    pool.allocate(h, v6).map(|ip| (ip, qtype))
+                                }
+                                _ => None,
+                            };
+                            match fake {
+                                // AAAA 查询但没有 v6 池：返回空 NOERROR，客户端回落 A。
+                                Some((ip, Some(qt))) if qt == ip_qtype(&ip) => {
+                                    Some(build_fakeip_response(&payload, ip))
+                                }
+                                Some((_, Some(_))) => Some(build_empty_success(&payload)),
+                                Some((ip, None)) => Some(build_fakeip_response(&payload, ip)),
+                                None => match &deps2.warp_dialer {
+                                    Some(dialer) => {
+                                        forward_via_first(dialer, deps2.warp.servers(), &payload)
+                                            .await
+                                    }
+                                    None => forward_first(deps2.warp.servers(), &payload).await,
+                                },
+                            }
+                        }
                     };
                     if let Some(resp) = reply {
                         let _ = sock2.send_to(&resp, peer).await;
@@ -424,7 +536,7 @@ async fn forward_once(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
     } else {
         SocketAddr::from(([0u16; 8], 0))
     };
-    let sock = tokio::net::UdpSocket::bind(bind).await?;
+    let sock = crate::client::sockopt::bind_udp(bind).await?;
     sock.connect(server).await?;
     sock.send(query).await?;
     let mut buf = vec![0u8; 65535];
@@ -504,5 +616,38 @@ mod tests {
         msg.extend_from_slice(&[0u8; 16]);
         let got = parse_answer(&msg, 28).expect("parse AAAA");
         assert!(matches!(got, IpAddr::V6(_)));
+    }
+
+    #[test]
+    fn fakeip_response_v4() {
+        let q = build_query("example.com", 1).unwrap();
+        let ip: IpAddr = "198.18.0.1".parse().unwrap();
+        let resp = build_fakeip_response(&q, ip);
+        assert_eq!(parse_question_host(&resp).as_deref(), Some("example.com"));
+        assert_ne!(resp[2] & 0x80, 0); // QR
+        assert_eq!(parse_answer(&resp, 1), Some(ip));
+        assert_eq!(parse_answer(&resp, 28), None); // 没有 AAAA
+    }
+
+    #[test]
+    fn fakeip_response_v6() {
+        let q = build_query("example.com", 28).unwrap();
+        let ip: IpAddr = "fc00::1".parse().unwrap();
+        let resp = build_fakeip_response(&q, ip);
+        assert_eq!(parse_question_host(&resp).as_deref(), Some("example.com"));
+        assert_eq!(parse_answer(&resp, 28), Some(ip));
+    }
+
+    #[test]
+    fn question_qtype_extraction() {
+        assert_eq!(parse_question_qtype(&build_query("a.com", 1).unwrap()), Some(1));
+        assert_eq!(parse_question_qtype(&build_query("a.com", 28).unwrap()), Some(28));
+        assert_eq!(parse_question_qtype(&[0u8; 12]), None);
+    }
+
+    #[test]
+    fn ip_qtype_mapping() {
+        assert_eq!(ip_qtype(&"1.2.3.4".parse().unwrap()), 1);
+        assert_eq!(ip_qtype(&"::1".parse().unwrap()), 28);
     }
 }

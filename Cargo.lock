@@ -3276,16 +3276,22 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2",
+ "async-trait",
  "axum",
  "chrono",
+ "etherparse",
  "frsp",
  "futures-util",
  "hex",
+ "ipnet",
+ "libc",
  "password-hash",
  "rand 0.8.8",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "socket2 0.5.10",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -3294,34 +3300,11 @@ dependencies = [
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
- "warpgen-client",
  "warpgen-core",
- "warpgen-scan",
- "warpgen-wg",
-]
-
-[[package]]
-name = "warpgen-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "clap",
- "etherparse",
- "frsp",
- "futures",
- "ipnet",
- "libc",
- "rand 0.8.8",
- "ring",
- "serde",
- "serde_json",
- "socket2 0.5.10",
- "tokio",
- "tracing",
- "tracing-subscriber",
+ "warpgen-iproute",
  "warpgen-masque",
  "warpgen-netstack",
+ "warpgen-scan",
  "warpgen-wg",
 ]
 
@@ -3345,6 +3328,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpgen-iproute"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "warpgen-masque"
 version = "0.1.0"
 dependencies = [
@@ -3357,6 +3351,7 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "serde_json",
+ "socket2 0.5.10",
  "tempfile",
  "time",
  "tokio",
@@ -3405,6 +3400,7 @@ dependencies = [
  "base64 0.22.1",
  "boringtun",
  "serde_json",
+ "socket2 0.5.10",
  "tokio",
  "tracing",
  "warpgen-netstack",

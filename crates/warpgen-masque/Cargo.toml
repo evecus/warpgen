@@ -9,6 +9,7 @@ rust-version.workspace = true
 anyhow = "1"
 base64 = "0.22"
 octets = "0.3"
+socket2 = { version = "0.5", features = ["all"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 pem = "3"
 quiche = { version = "0.22", features = ["boringssl-vendored"] }
