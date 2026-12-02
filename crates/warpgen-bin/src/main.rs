@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{io::Write as _, sync::Arc, time::Duration};
 
 use aes_gcm::{
     AeadCore, Aes256Gcm,
@@ -1018,6 +1018,62 @@ async fn index_html() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("../static/index.html"))
 }
 
+/// `warpgen ruleset-convert -i <输入> [-o <输出>]`
+///
+/// 把文本规则集编译为 `.frs` 二进制（FST + 区间树，mmap 零拷贝加载）。
+/// 输入格式按内容自动探测（与路由器 `RULE-SET` 加载逻辑一致）：
+/// sing-box JSON（`{` 开头）/ mihomo YAML（含 `payload:`）/ key:value 文本。
+/// `-o` 缺省时输出为输入路径替换扩展名为 `.frs`。
+fn ruleset_convert(args: &[String]) -> anyhow::Result<()> {
+    let mut input: Option<&str> = None;
+    let mut output: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-i" | "--input" => {
+                input = Some(it.next().ok_or_else(|| anyhow::anyhow!("-i 缺少参数值"))?)
+            }
+            "-o" | "--output" => {
+                output = Some(it.next().ok_or_else(|| anyhow::anyhow!("-o 缺少参数值"))?.into())
+            }
+            "-h" | "--help" => {
+                println!("用法: warpgen ruleset-convert -i <输入.yaml|json|txt> [-o <输出.frs>]");
+                return Ok(());
+            }
+            other => anyhow::bail!("未知参数 `{other}`，用法: warpgen ruleset-convert -i <输入> [-o <输出>]"),
+        }
+    }
+    let input = input.ok_or_else(|| anyhow::anyhow!("缺少 -i <输入文件>"))?;
+
+    let text = std::fs::read_to_string(input)?;
+    let trimmed = text.trim_start();
+    let compiled = if trimmed.starts_with('{') {
+        frsp::compiler::CompiledRuleSet::from_singbox_json(&text)?
+    } else if text.contains("payload:") {
+        frsp::compiler::CompiledRuleSet::from_mihomo_yaml(&text, None)?
+    } else {
+        frsp::compiler::CompiledRuleSet::from_text(&text)?
+    };
+
+    let out_path = output.unwrap_or_else(|| {
+        std::path::Path::new(input)
+            .with_extension("frs")
+            .to_string_lossy()
+            .into_owned()
+    });
+    let out = std::fs::File::create(&out_path)?;
+    let mut w = std::io::BufWriter::new(out);
+    compiled.serialize(&mut w)?;
+    w.flush()?;
+    println!(
+        "{} -> {} ({} entries)",
+        input,
+        out_path,
+        compiled.total_entries()
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
@@ -1026,6 +1082,16 @@ async fn main() -> anyhow::Result<()> {
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warpgen=info".into()))
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    // 子命令分流：`warpgen ruleset-convert -i rules.yaml [-o rules.frs]`
+    // 不依赖数据库/面板，独立完成后退出。
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("ruleset-convert") {
+        return ruleset_convert(&argv[1..]);
+    }
+    if let Some(arg) = argv.first() {
+        anyhow::bail!("未知子命令 `{arg}`，可用：ruleset-convert；无参数则启动面板服务");
+    }
 
     let db_url = std::env::var("WARPGEN_DB").unwrap_or_else(|_| "sqlite://warpgen.db".into());
     let db_opts = SqliteConnectOptions::from_str(&db_url)?

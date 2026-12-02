@@ -3278,6 +3278,7 @@ dependencies = [
  "argon2",
  "axum",
  "chrono",
+ "frsp",
  "futures-util",
  "hex",
  "password-hash",

@@ -29,7 +29,14 @@ deploy/                 Caddyfile 与 docker-compose
 - **出站**：warp（隧道底层协议在面板选择：wireguard = warpgen-wg，MTU 1420 / keepalive 25s；masque = warpgen-masque，CONNECT-IP over QUIC/443，MTU 1280）与 direct 直连；默认出站在面板里选择
 - **MASQUE 协议要点**（对齐官方客户端逆向结果，参考 usque）：HTTP/3 Extended CONNECT 伪头 `:protocol: cf-connect-ip`（Cloudflare 私有，非 RFC 9484）；客户端认证 = enroll 换出的 ECDSA P-256 私钥签发的 24h 自签证书；服务端按注册返回的 SPKI 逐字节 pin；datagram 载荷 = `varint(flow_id)` + `varint(0)` + 裸 IP 包
 - **自启动恢复**：隧道启动参数随启动写库（`settings.tunnel_last_config_id` / `tunnel_last_server`），手动停止时清除；进程重启（含 systemd/docker 自启动）后自动按上次配置拉起隧道，失败只记日志不阻塞面板
-- **路由**：`DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `IP-CIDR6` / `RULE-SET,<file>,<policy>` / `MATCH`；规则集用 [frsp](https://crates.io/crates/frsp)（与 ant 二进制规则集同源，FST 索引 `.frs`，也支持文本 / mihomo YAML / sing-box JSON 自动探测）
+- **路由**：`DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `IP-CIDR6` / `RULE-SET,<file>,<policy>` / `MATCH`；规则集用 [frsp](https://crates.io/crates/frsp)（与 ant 二进制规则集同源，FST 索引 `.frs`，也支持文本 / mihomo YAML / sing-box JSON 自动探测）。文本规则集可直接喂给 `RULE-SET`（运行时自动编译）；大规则集（geosite 等）建议先转 `.frs` 二进制，启动免编译、mmap 零拷贝加载：
+
+  ```bash
+  warpgen ruleset-convert -i geosite-cn.yaml              # 输出 geosite-cn.frs
+  warpgen ruleset-convert -i geosite-cn.json -o out.frs   # 指定输出路径
+  ```
+
+  输入格式按内容自动探测：sing-box JSON（`{` 开头）/ mihomo YAML（含 `payload:`）/ key:value 文本（`domain: a.com`、`domain-suffix: b.com`、`ip-cidr: 1.2.3.0/24`、`port: 443`）。注意 ant 的 `ruleset-convert` 产的是 `.ars`（ARST），与 `.frs` 格式不互通。
 - **嗅探**：TLS ClientHello SNI、HTTP Host、QUIC Initial SNI（IP 直连目标参与分流）
 - **DNS（与出站绑定）**：直连出站的域名用「直连 DNS」解析（本地 socket 发查询）；warp 出站的域名用「代理 DNS」解析（查询经 WARP 隧道发出）；block 出站的域名在 53 劫持下返回空 NOERROR（`rcode://success` 语义）；上游全挂回落系统解析，53 劫持按路由规则选上游转发
 
