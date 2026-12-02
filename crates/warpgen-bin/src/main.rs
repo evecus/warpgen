@@ -1462,13 +1462,46 @@ async fn main() -> anyhow::Result<()> {
         .merge(protected)
         .fallback(index_html)
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
 
     let bind = std::env::var("WARPGEN_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("warpgen listening on {bind}");
-    axum::serve(listener, app).await?;
+    // 不用 with_graceful_shutdown：SSE（/api/events）等长连接会让优雅排空一直挂起。
+    // 收到信号后直接放弃 serve future，先清理 ip-auto-route 再退出。
+    tokio::select! {
+        r = axum::serve(listener, app) => { r?; }
+        _ = shutdown_signal() => {
+            tracing::info!("收到退出信号，清理 ip-auto-route 并停止隧道");
+        }
+    }
+    shutdown_cleanup(&state).await;
     Ok(())
+}
+
+/// 等待 SIGINT（Ctrl+C）或 SIGTERM（systemctl stop / kill）。
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).ok();
+    let mut int = signal(SignalKind::interrupt()).ok();
+    let mut hup = signal(SignalKind::hangup()).ok();
+    tokio::select! {
+        _ = async { match term.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {}
+        _ = async { match int.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {}
+        _ = async { match hup.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {}
+    }
+}
+
+/// 进程退出前清理：先摘 ip-auto-route guard（nft/策略路由/sysctl），再停隧道。
+/// 与 tunnel_stop 不同：不清除 tunnel_last，下次启动仍可 auto-resume。
+async fn shutdown_cleanup(state: &AppState) {
+    let mut st = state.tunnel.write().await;
+    if let Some(guard) = st.iproute.take() {
+        drop(guard);
+    }
+    if let Some(handle) = st.handle.take() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle.stop()).await;
+    }
 }
 
 #[cfg(test)]
