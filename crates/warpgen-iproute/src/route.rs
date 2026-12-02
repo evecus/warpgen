@@ -24,6 +24,34 @@ fn run(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Fake-IP v6 网段所挂的 dummy 网卡（对齐 ant `ant-dummy` / nexa `routing.dummy_device`）。
+const DUMMY_DEVICE: &str = "warpgen-dummy";
+
+/// 给 Fake-IP v6 网段一条路由：否则本机/转发到 fakeip6 的包在 tproxy 之前就被内核
+/// 以 ENETUNREACH 拒绝（没有 v6 默认路由时尤甚）。失败只告警，不影响其余规则。
+fn install_dummy(p: &Params) {
+    let Some(range) = p.fakeip_v6.as_deref() else {
+        return;
+    };
+    let _ = Command::new("ip").args(["link", "add", DUMMY_DEVICE, "type", "dummy"]).output();
+    let _ = Command::new("ip").args(["link", "set", "dev", DUMMY_DEVICE, "up"]).output();
+    match Command::new("ip")
+        .args(["-6", "route", "replace", range, "dev", DUMMY_DEVICE])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            info!(device = DUMMY_DEVICE, range, "iproute: fake-ip6 dummy route installed");
+        }
+        Ok(o) => tracing::warn!(
+            err = %String::from_utf8_lossy(&o.stderr).trim(),
+            device = DUMMY_DEVICE,
+            range,
+            "iproute: fake-ip6 dummy route failed"
+        ),
+        Err(e) => tracing::warn!(err = %e, "iproute: `ip` failed for fake-ip6 dummy route"),
+    }
+}
+
 /// 安装 tproxy 策略路由。
 pub fn install(p: &Params) -> Result<()> {
     let families: &[&str] = if p.ipv6 { &["-4", "-6"] } else { &["-4"] };
@@ -62,6 +90,7 @@ pub fn install(p: &Params) -> Result<()> {
         mark = format!("0x{:x}/0x{:x}", p.fwmark, p.fwmask),
         "iproute: tproxy policy routing installed"
     );
+    install_dummy(p);
     Ok(())
 }
 
@@ -78,5 +107,9 @@ pub fn cleanup(p: &Params) {
         let _ = Command::new("ip")
             .args([fam, "route", "flush", "table", &p.table.to_string()])
             .output();
+    }
+    // 删网卡同时带走其上的 fakeip6 路由。
+    if p.fakeip_v6.is_some() {
+        let _ = Command::new("ip").args(["link", "del", DUMMY_DEVICE]).output();
     }
 }

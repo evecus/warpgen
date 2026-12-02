@@ -79,13 +79,24 @@ fn bare(elems: &[String]) -> String {
 
 /// `set <name> { type <ty>; flags interval[, auto-merge]; elements = { .. } }`
 fn emit_set(s: &mut String, name: &str, ty: &str, auto_merge: bool, elems: &[String]) {
+    emit_set_q(s, name, ty, auto_merge, elems, false)
+}
+
+/// 同 [`emit_set`]，`quote` 为真时元素加双引号（ifname 集合：`br-lan`、`eth0.100`、
+/// 数字开头的网卡名不加引号会被 nft 解析失败；对齐 ant）。
+fn emit_set_q(s: &mut String, name: &str, ty: &str, auto_merge: bool, elems: &[String], quote: bool) {
     s.push_str(&format!("\tset {name} {{\n\t\ttype {ty}\n"));
     s.push_str("\t\tflags interval\n");
     if auto_merge {
         s.push_str("\t\tauto-merge\n");
     }
     if !elems.is_empty() {
-        s.push_str(&format!("\t\telements = {{ {} }}\n", bare(elems)));
+        let list = if quote {
+            elems.iter().map(|e| format!("\"{e}\"")).collect::<Vec<_>>().join(", ")
+        } else {
+            bare(elems)
+        };
+        s.push_str(&format!("\t\telements = {{ {list} }}\n"));
     }
     s.push_str("\t}\n\n");
 }
@@ -240,7 +251,7 @@ fn build_script(p: &Params) -> String {
     emit_set(&mut s, "reserved_ip", "ipv4_addr", true, &p.bypass_ip);
     emit_set(&mut s, "reserved_ip6", "ipv6_addr", true, &p.bypass_ip6);
     if p.lan_proxy {
-        emit_set(&mut s, "lan_inbound_device", "ifname", true, &p.lan_interface);
+        emit_set_q(&mut s, "lan_inbound_device", "ifname", true, &p.lan_interface, true);
     }
 
     // ── 本地（router）链 ────────────────────────────────────────────────
@@ -398,6 +409,7 @@ mod tests {
         p.lan_interface = vec!["eth0".into()];
         let s = build_script(&p);
         assert!(s.contains("chain lan_tproxy"));
+        assert!(s.contains("elements = { \"eth0\" }"), "ifname 集合元素需加引号");
         assert!(s.contains("iifname @lan_inbound_device meta l4proto vmap { tcp: jump lan_tproxy, udp: jump lan_tproxy }"));
         // LAN 作用域不做 cgroup/gid 防回环（无本机 socket）
         let lan_chain = s.split("chain mangle_prerouting_lan").nth(1).unwrap();
