@@ -61,7 +61,8 @@ pub async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream> {
     match sock.connect(&addr.into()) {
         Ok(()) => {}
         // 非阻塞 connect 的正常路径：EINPROGRESS，用 writable().await 等完成。
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        // Windows 的非阻塞 connect 返回 WSAEWOULDBLOCK（ErrorKind::WouldBlock）。
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) || e.kind() == std::io::ErrorKind::WouldBlock => {}
         Err(e) => return Err(e).with_context(|| format!("tcp connect {addr}")),
     }
     let stream = TcpStream::from_std(sock.into())?;

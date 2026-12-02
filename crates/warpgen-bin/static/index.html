@@ -71,6 +71,18 @@
     .tabs button.active { color: #0969da; border-bottom-color: #0969da; font-weight: 600; }
     .page { display: none; }
     .page.active { display: block; }
+    /* 运行页：状态大图标 */
+    .state-icons { display: flex; gap: 24px; margin: 8px 0 20px; }
+    .state-icon {
+      flex: 1; max-width: 220px; text-align: center; padding: 20px 12px;
+      border: 2px solid #d0d7de; border-radius: 12px; opacity: .35; filter: grayscale(1);
+      transition: opacity .2s, filter .2s, border-color .2s;
+    }
+    .state-icon svg { width: 96px; height: 96px; display: block; margin: 0 auto 8px; }
+    .state-icon .label { font-size: 16px; font-weight: 600; }
+    .state-icon.active { opacity: 1; filter: none; }
+    .state-icon.running.active { border-color: #1a7f37; color: #1a7f37; }
+    .state-icon.stopped.active { border-color: #cf222e; color: #cf222e; }
     .hint { font-size: 12px; color: #77839a; margin: -6px 0 10px; }
     .switch-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
     .switch-row input { width: auto; margin: 0; }
@@ -93,13 +105,43 @@
 
   <div id="app" style="display:none">
     <div class="tabs">
-      <button id="tab-route" class="active" onclick="showPage('route')">路由配置</button>
+      <button id="tab-run" class="active" onclick="showPage('run')">运行</button>
+      <button id="tab-route" onclick="showPage('route')">路由配置</button>
       <button id="tab-warp" onclick="showPage('warp')">WARP 配置</button>
       <button id="tab-proxy" onclick="showPage('proxy')">代理配置</button>
     </div>
 
     <!-- ── 路由配置（代理客户端功能）────────────────────────────────── -->
-    <div class="page active" id="page-route">
+    <!-- ── 运行 ────────────────────────────────────────────────────── -->
+    <div class="page active" id="page-run">
+      <div class="card">
+        <h2>运行状态</h2>
+        <div class="state-icons">
+          <div id="iconRunning" class="state-icon running">
+            <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="48" cy="48" r="40"/>
+              <path d="M28 49l14 14 27-30"/>
+            </svg>
+            <div class="label">运行中</div>
+          </div>
+          <div id="iconStopped" class="state-icon stopped active">
+            <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="48" cy="48" r="40"/>
+              <rect x="34" y="34" width="28" height="28" rx="3" fill="currentColor"/>
+            </svg>
+            <div class="label">已停止</div>
+          </div>
+        </div>
+        <div id="tunnelStatus" class="muted">未运行</div>
+        <div style="margin-top:12px">
+          <button id="tunnelStartBtn">启动</button>
+          <button id="tunnelStopBtn" class="secondary">停止</button>
+        </div>
+        <div id="tunnelMsg" class="muted"></div>
+      </div>
+    </div>
+
+    <div class="page" id="page-route">
       <div class="card">
         <h2>代理客户端</h2>
         <div class="grid">
@@ -171,9 +213,9 @@
       <div class="grid">
         <div class="card">
           <h2>生成配置</h2>
-          <label>名称（可选）</label>
-          <input id="configName" placeholder="warp-YYYYMMDD-HHMMSS">
+          <div id="configInfo" class="muted">暂无配置</div>
           <button id="genBtn">生成 WARP 配置</button>
+          <button id="delBtn" class="secondary" disabled>删除配置</button>
           <button id="scanBtn" class="secondary">扫描端点</button>
           <div id="actionMsg" class="muted"></div>
         </div>
@@ -199,14 +241,6 @@
       </div>
 
       <div class="card">
-        <h2>已生成配置</h2>
-        <table>
-          <thead><tr><th>ID</th><th>名称</th><th>Endpoint</th><th>创建时间</th><th>操作</th></tr></thead>
-          <tbody id="configRows"></tbody>
-        </table>
-      </div>
-
-      <div class="card">
         <h2>可用端点</h2>
         <table>
           <thead><tr><th>主机</th><th>端口</th><th>RTT</th><th>最后发现</th></tr></thead>
@@ -216,12 +250,7 @@
 
       <div class="card">
         <h2>WARP 隧道</h2>
-        <div id="tunnelStatus" class="muted">未运行</div>
         <div class="grid">
-          <div>
-            <label>使用配置</label>
-            <select id="tunnelConfig"></select>
-          </div>
           <div>
             <label>WARP 端点（扫描结果，选择后覆盖配置中的 server）</label>
             <select id="tunnelEndpoint">
@@ -237,11 +266,9 @@
           </div>
         </div>
         <div style="margin-top:8px">
-          <button id="tunnelStartBtn">启动隧道</button>
-          <button id="tunnelStopBtn" class="secondary">停止隧道</button>
-          <button id="tunnelRefreshBtn" class="secondary">刷新状态</button>
+          <button id="saveSettingsBtn4">保存设置</button>
         </div>
-        <div id="tunnelMsg" class="muted"></div>
+        <div id="settingsMsg4" class="muted"></div>
       </div>
     </div>
 
@@ -335,9 +362,11 @@
   <script>
     const $ = (id) => document.getElementById(id);
     let eventSource = null;
+    let proxyPageHidden = false;
 
     function showPage(name) {
-      for (const p of ['route', 'warp', 'proxy']) {
+      for (const p of ['run', 'route', 'warp', 'proxy']) {
+        if (p === 'proxy' && proxyPageHidden) continue;
         $('page-' + p).classList.toggle('active', p === name);
         $('tab-' + p).classList.toggle('active', p === name);
       }
@@ -360,20 +389,21 @@
       return text ? JSON.parse(text) : null;
     }
 
+    // 只保留一份配置：有配置时「生成」置灰、「删除」可用；启动隧道直接使用它。
+    let currentConfig = null;
     async function loadConfigs() {
       const items = await api('/api/configs');
-      $('configRows').innerHTML = items.map((x) => `
-        <tr>
-          <td>${x.id}</td>
-          <td>${escapeHtml(x.name)}</td>
-          <td>${escapeHtml(x.endpoint)}</td>
-          <td>${escapeHtml(x.created_at)}</td>
-          <td><a href="/api/configs/${x.id}/download?type=wg">下载 WG</a>${x.has_masque ? ' · <a href="/api/configs/' + x.id + '/download?type=masque">下载 MASQUE</a>' : ''} ·
-              <a href="#" onclick="deleteConfig(${x.id}); return false;">删除</a></td>
-        </tr>`).join('') || '<tr><td colspan="5" class="muted">暂无配置</td></tr>';
-      $('tunnelConfig').innerHTML = items.map((x) =>
-        `<option value="${x.id}">#${x.id} ${escapeHtml(x.name)}（${escapeHtml(x.endpoint)}）</option>`
-      ).join('') || '<option value="">（暂无配置，请先生成）</option>';
+      currentConfig = items.length ? items[0] : null;
+      if (currentConfig) {
+        const x = currentConfig;
+        $('configInfo').innerHTML = `已生成配置 #${x.id} · ${escapeHtml(x.created_at)} · ${escapeHtml(x.endpoint)}`;
+        $('configInfo').className = 'ok';
+      } else {
+        $('configInfo').textContent = '暂无配置，请先生成';
+        $('configInfo').className = 'muted';
+      }
+      $('genBtn').disabled = !!currentConfig || generating;
+      $('delBtn').disabled = !currentConfig || generating;
     }
 
     async function loadEndpoints() {
@@ -429,19 +459,22 @@
       if (s.running) {
         $('tunnelStatus').textContent = `运行中 · 配置 ${s.config_name || '?'} · 启动于 ${s.started_at || '?'} · 默认出站 ${s.policy}${proxyTag}`;
         $('tunnelStatus').className = 'ok';
+        $('iconRunning').classList.add('active');
+        $('iconStopped').classList.remove('active');
         $('tunnelStartBtn').disabled = true;
         $('tunnelStopBtn').disabled = false;
       } else {
         $('tunnelStatus').textContent = '未运行（默认出站 ' + (s.policy || 'warp') + '）';
         $('tunnelStatus').className = 'muted';
+        $('iconRunning').classList.remove('active');
+        $('iconStopped').classList.add('active');
         $('tunnelStartBtn').disabled = false;
         $('tunnelStopBtn').disabled = true;
       }
     }
 
     function tunnelConfigId() {
-      const first = document.querySelector('#tunnelConfig option');
-      return first ? Number(first.value) : null;
+      return currentConfig ? Number(currentConfig.id) : null;
     }
 
     async function startTunnel() {
@@ -488,9 +521,17 @@
       }[c]));
     }
 
-    async function deleteConfig(id) {
-      if (!confirm('删除这条配置？')) return;
-      await api(`/api/configs/${id}`, { method: 'DELETE' });
+    async function deleteConfig() {
+      if (!currentConfig) return;
+      if (!confirm('删除当前 WARP 配置？删除后可重新生成。')) return;
+      try {
+        await api(`/api/configs/${currentConfig.id}`, { method: 'DELETE' });
+        $('actionMsg').textContent = '配置已删除，可重新生成';
+        $('actionMsg').className = 'ok';
+      } catch (err) {
+        $('actionMsg').textContent = '删除失败：' + err.message;
+        $('actionMsg').className = 'error';
+      }
       await loadConfigs();
     }
 
@@ -502,10 +543,27 @@
         const line = `[${new Date().toLocaleTimeString()}] ${data.event} ${data.job_id} ${JSON.stringify(data.data)}\n`;
         $('events').textContent += line;
         $('events').scrollTop = $('events').scrollHeight;
+        if (data.event === 'done' || data.event === 'error') {
+          generating = false;
+          loadConfigs().catch(() => {});
+        }
       });
     }
 
+    // 非 Linux（如 Windows）不支持 ip-auto-route：隐藏「代理配置」页签。
+    async function applyPlatform() {
+      try {
+        const r = await fetch('/api/auth-mode', { credentials: 'same-origin' });
+        const mode = r.ok ? await r.json() : {};
+        if (mode.proxy_route_supported === false) {
+          $('tab-proxy').style.display = 'none';  // 页面本身保留在 DOM 中（表单字段仍被读写），但不可达
+          proxyPageHidden = true;
+        }
+      } catch (_) {}
+    }
+
     async function enterApp() {
+      await applyPlatform();
       $('loginCard').style.display = 'none';
       $('app').style.display = 'block';
       $('loginMsg').textContent = '';
@@ -543,22 +601,25 @@
       }
     })();
 
+    let generating = false;
     $('genBtn').addEventListener('click', async () => {
+      if (currentConfig) return;
+      generating = true;
       $('genBtn').disabled = true;
+      $('delBtn').disabled = true;
       $('actionMsg').textContent = '正在生成，请看任务事件...';
       $('actionMsg').className = 'muted';
       try {
-        await api('/api/generate', {
-          method: 'POST',
-          body: JSON.stringify({ name: $('configName').value || null }),
-        });
+        await api('/api/generate', { method: 'POST', body: JSON.stringify({}) });
+        // 生成完成后由 SSE 的 done/error 事件触发 loadConfigs() 刷新按钮状态。
       } catch (err) {
+        generating = false;
         $('actionMsg').textContent = '失败：' + err.message;
         $('actionMsg').className = 'error';
-      } finally {
-        $('genBtn').disabled = false;
+        await loadConfigs().catch(() => {});
       }
     });
+    $('delBtn').addEventListener('click', deleteConfig);
 
     $('scanBtn').addEventListener('click', async () => {
       $('scanBtn').disabled = true;
@@ -618,6 +679,7 @@
       ['saveSettingsBtn', 'settingsMsg'],
       ['saveSettingsBtn2', 'settingsMsg2'],
       ['saveSettingsBtn3', 'settingsMsg3'],
+      ['saveSettingsBtn4', 'settingsMsg4'],
     ]) {
       $(btn).addEventListener('click', async () => {
         try {
@@ -647,7 +709,11 @@
 
     $('tunnelStartBtn').addEventListener('click', startTunnel);
     $('tunnelStopBtn').addEventListener('click', stopTunnel);
-    $('tunnelRefreshBtn').addEventListener('click', loadTunnelStatus);
+    // 没有「刷新状态」按钮后，定时轮询以保持状态图标与实际一致。
+    setInterval(() => {
+      if (document.hidden || $('app').style.display === 'none') return;
+      loadTunnelStatus().catch(() => {});
+    }, 5000);
 
     window.deleteConfig = deleteConfig;
   </script>

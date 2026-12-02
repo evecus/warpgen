@@ -640,7 +640,11 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
 
 /// 公开端点：告诉前端当前是否需要登录。
 async fn auth_mode(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "auth_required": state.auth_required }))
+    Json(serde_json::json!({
+        "auth_required": state.auth_required,
+        // ip-auto-route（nftables tproxy）仅 Linux 支持；非 Linux 前端隐藏「代理配置」页。
+        "proxy_route_supported": cfg!(target_os = "linux"),
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -725,6 +729,17 @@ struct GenerateRequest {
 }
 
 async fn generate(State(state): State<AppState>, Json(body): Json<GenerateRequest>) -> Response {
+    // 只允许保留一份配置：已有配置时拒绝（需先删除）。
+    match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM configs")
+        .fetch_one(&state.pool)
+        .await
+    {
+        Ok(n) if n > 0 => {
+            return (StatusCode::CONFLICT, "已存在 WARP 配置，请先删除后再生成").into_response();
+        }
+        Ok(_) => {}
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
     let job_id = random_hex(16);
     if insert_job(&state.pool, &job_id, "generate").await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -867,6 +882,11 @@ async fn download_config(
 }
 
 async fn delete_config(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    if state.tunnel.read().await.handle.is_some() {
+        return (StatusCode::CONFLICT, "隧道运行中，请先停止隧道再删除配置").into_response();
+    }
+    // 配置删除后，auto-resume 记录的 config id 也随之失效。
+    let _ = clear_tunnel_last(&state.pool).await;
     match sqlx::query("DELETE FROM configs WHERE id = ?")
         .bind(id)
         .execute(&state.pool)
@@ -1480,6 +1500,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// 等待 SIGINT（Ctrl+C）或 SIGTERM（systemctl stop / kill）。
+#[cfg(unix)]
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).ok();
@@ -1490,6 +1511,12 @@ async fn shutdown_signal() {
         _ = async { match int.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {}
         _ = async { match hup.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {}
     }
+}
+
+/// Windows：只监听 Ctrl+C。
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// 进程退出前清理：先摘 ip-auto-route guard（nft/策略路由/sysctl），再停隧道。
