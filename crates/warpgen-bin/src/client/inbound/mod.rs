@@ -2,10 +2,10 @@
 //! Linux tproxy（TCP SO_ORIGINAL_DST + UDP IP_RECVORIGDSTADDR + raw socket 回源）。
 
 pub mod mixed;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod tproxy;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use tproxy::run_tproxy;
 pub use mixed::run_mixed;
 
@@ -148,7 +148,7 @@ pub async fn peek_sniff_tcp(stream: &mut tokio::net::TcpStream, sniff: bool) -> 
 }
 
 /// 非 Linux 平台的 tproxy 占位：直接报错。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub async fn run_tproxy(
     bind: std::net::SocketAddr,
     _ctx: Ctx,

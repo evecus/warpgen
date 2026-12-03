@@ -113,11 +113,11 @@ impl WgConfig {
 fn bind_marked_udp(bind: SocketAddr, so_mark: Option<u32>) -> Result<tokio::net::UdpSocket> {
     let domain = if bind.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(mark) = so_mark.filter(|m| *m != 0) {
         sock.set_mark(mark).with_context(|| format!("SO_MARK {mark}"))?;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = so_mark;
     sock.set_nonblocking(true)?;
     sock.bind(&bind.into()).with_context(|| format!("udp bind {bind}"))?;

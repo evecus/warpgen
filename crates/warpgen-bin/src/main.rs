@@ -643,7 +643,7 @@ async fn auth_mode(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "auth_required": state.auth_required,
         // ip-auto-route（nftables tproxy）仅 Linux 支持；非 Linux 前端隐藏「代理配置」页。
-        "proxy_route_supported": cfg!(target_os = "linux"),
+        "proxy_route_supported": cfg!(any(target_os = "linux", target_os = "android")),
     }))
 }
 

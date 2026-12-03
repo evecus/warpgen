@@ -24,25 +24,25 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod cgroup;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod nft;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod route;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod sysctl;
 
 /// nft 表名 / comment 标签。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const TABLE: &str = "warpgen-iproute";
 
 /// 劫持 fwmark（nexa routing.tproxy_fw_mark）：被标记的包走策略路由进 lo。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const TPROXY_FWMARK: u32 = 0x0000_0080;
 
 /// fwmark 位窗（nexa routing.tproxy_fw_mask）：只动低 8 位，不破坏其他服务的标记。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const FW_MASK: u32 = 0x0000_00ff;
 
 /// 进程出站 SO_MARK 默认值（ant `global.mark` 同款 auto 255）。
@@ -53,20 +53,20 @@ pub const FW_MASK: u32 = 0x0000_00ff;
 pub const SO_MARK_DEFAULT: u32 = 0x0000_00ff;
 
 /// 策略路由表号 / 优先级（nexa 同款 80 / 1024）。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const TPROXY_TABLE: u32 = 80;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const TPROXY_PREF: u32 = 1024;
 
 /// 默认 cgroup v2 子目录名 → `/sys/fs/cgroup/services/<name>`。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const CGROUP_NAME: &str = "warpgen";
 /// cgroup v1 net_cls classid。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const CGROUP_ID: &str = "0x07250725";
 
 /// 永不劫持的保留 IPv4 目的网段（nexa proxy.reserved_ip）。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const RESERVED_IP4: &[&str] = &[
     "0.0.0.0/8",
     "10.0.0.0/8",
@@ -80,7 +80,7 @@ pub const RESERVED_IP4: &[&str] = &[
 ];
 
 /// 永不劫持的保留 IPv6 目的网段（nexa proxy.reserved_ip6）。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub const RESERVED_IP6: &[&str] = &[
     "::/128",
     "::1/128",
@@ -164,7 +164,7 @@ pub struct Config {
     pub router_proxy: Option<bool>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
     use super::*;
     use anyhow::bail;
@@ -321,7 +321,7 @@ mod imp {
     ///
     /// 校验：不允许与劫持 fwmark（0x80，位窗 0xff）同值，否则进程自身出站
     /// 包会命中 `ip rule fwmark` 策略路由形成回环。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn resolve_so_mark(cfg: &Config) -> Result<u32> {
         let mark = raw_so_mark(cfg);
         if mark & FW_MASK == TPROXY_FWMARK {
@@ -333,7 +333,7 @@ mod imp {
         Ok(mark)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn raw_so_mark(cfg: &Config) -> u32 {
         cfg.mark
             .filter(|m| *m != 0)
@@ -456,34 +456,34 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use imp::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn early_prepare_cfg(cfg: &Config) -> Result<()> {
     early_prepare(cfg)
 }
 
 /// 非 Linux 平台占位：始终报错。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn early_prepare(_cfg: &Config) -> Result<()> {
     anyhow::bail!("iproute is only supported on Linux")
 }
 
 /// 非 Linux 平台占位 guard（不可构造，仅用于统一签名）。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub struct Guard {
     _priv: (),
 }
 
 /// 非 Linux 平台占位：始终报错。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn apply(_cfg: &Config) -> Result<Guard> {
     anyhow::bail!("iproute is only supported on Linux")
 }
 
 /// 非 Linux 占位：返回默认 SO_MARK（255）。
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn resolve_so_mark(_cfg: &Config) -> Result<u32> {
     Ok(SO_MARK_DEFAULT)
 }
@@ -512,7 +512,7 @@ mod tests {
     }
 
     /// SO_MARK 解析：缺省 255；与劫持 fwmark 0x80（位窗 0xff）同值被拒。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn so_mark_resolution() {
         let cfg = Config::default();

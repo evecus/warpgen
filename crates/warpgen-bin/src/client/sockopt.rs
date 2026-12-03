@@ -39,7 +39,7 @@ pub fn fwmark_nonzero() -> Option<u32> {
 
 /// bind / connect 之前打 SO_MARK。非 Linux 平台为 no-op。
 fn apply_mark(sock: &Socket) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let mark = fwmark();
         if mark != 0 {
@@ -48,7 +48,7 @@ fn apply_mark(sock: &Socket) {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = sock;
 }
 
