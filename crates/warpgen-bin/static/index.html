@@ -230,8 +230,18 @@
           <input id="scanPorts">
           <label>并发数</label>
           <input id="concurrency" type="number" min="1" max="512">
-          <label>TLS 分片（预留开关）</label>
+          <label>TLS 分片（仅直连出站；把首个 ClientHello 切成多段发送，用于对抗 SNI 阻断）</label>
           <input id="tlsFragment" type="checkbox">
+          <div class="grid">
+            <div>
+              <label>每片字节数（最小-最大）</label>
+              <input id="tlsFragmentLength" placeholder="100-200">
+            </div>
+            <div>
+              <label>片间延迟 ms（最小-最大）</label>
+              <input id="tlsFragmentInterval" placeholder="10-20">
+            </div>
+          </div>
           <div style="margin-top:8px">
             <button id="saveSettingsBtn2">保存设置</button>
             <button id="logoutBtn" class="secondary">退出</button>
@@ -425,6 +435,8 @@
       $('scanPorts').value = (s.scan_ports || []).join(',');
       $('concurrency').value = s.scan_concurrency || 64;
       $('tlsFragment').checked = !!s.tls_fragment;
+      $('tlsFragmentLength').value = s.tls_fragment_length || '';
+      $('tlsFragmentInterval').value = s.tls_fragment_interval || '';
       $('tunnelMixed').value = s.tunnel_mixed_bind || '127.0.0.1:2080';
       $('tunnelTproxy').value = s.tunnel_tproxy_bind || '';
       $('tunnelOutbound').value = s.tunnel_outbound || 'warp';
@@ -644,6 +656,8 @@
         scan_ports: $('scanPorts').value.split(',').map((x) => Number(x.trim())).filter(Boolean),
         scan_concurrency: Number($('concurrency').value) || 64,
         tls_fragment: $('tlsFragment').checked,
+        tls_fragment_length: $('tlsFragmentLength').value.trim(),
+        tls_fragment_interval: $('tlsFragmentInterval').value.trim(),
         tunnel_mixed_bind: $('tunnelMixed').value || '127.0.0.1:2080',
         tunnel_tproxy_bind: $('tunnelTproxy').value || '',
         tunnel_outbound: $('tunnelOutbound').value || 'warp',

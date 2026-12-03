@@ -45,6 +45,10 @@ struct RuntimeSettings {
     scan_ports: Vec<u16>,
     scan_concurrency: usize,
     tls_fragment: bool,
+    /// TLS 分片每片字节数范围（`最小-最大`，空 = 100-200）。
+    tls_fragment_length: String,
+    /// TLS 分片片间延迟范围（毫秒，`最小-最大`，空 = 10-20）。
+    tls_fragment_interval: String,
     tunnel_mixed_bind: String,
     tunnel_tproxy_bind: String,
     tunnel_outbound: String,
@@ -99,6 +103,8 @@ impl Default for RuntimeSettings {
             scan_ports: vec![2408, 500, 1701, 4500],
             scan_concurrency: 64,
             tls_fragment: false,
+            tls_fragment_length: String::new(),
+            tls_fragment_interval: String::new(),
             tunnel_mixed_bind: "127.0.0.1:2080".into(),
             tunnel_tproxy_bind: String::new(),
             tunnel_outbound: "warp".into(),
@@ -202,6 +208,9 @@ fn validate_proxy_settings(s: &RuntimeSettings) -> Result<(), String> {
     match s.proxy_bypass_type.trim().to_ascii_lowercase().as_str() {
         "" | "cgroup" | "gid" | "mark" => {}
         other => return Err(format!("防回环类型 `{other}` 无效（可选 cgroup | gid | mark）")),
+    }
+    if s.tls_fragment {
+        client::outbound::fragment::FragmentConfig::parse(&s.tls_fragment_length, &s.tls_fragment_interval)?;
     }
     if s.tunnel_fakeip_enabled {
         client::fakeip::FakeIpPool::new(
@@ -326,6 +335,14 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<RuntimeSettings> {
             "tls_fragment" => {
                 settings.tls_fragment = serde_json::from_str(&value).unwrap_or(settings.tls_fragment)
             }
+            "tls_fragment_length" => {
+                settings.tls_fragment_length =
+                    serde_json::from_str(&value).unwrap_or(settings.tls_fragment_length)
+            }
+            "tls_fragment_interval" => {
+                settings.tls_fragment_interval =
+                    serde_json::from_str(&value).unwrap_or(settings.tls_fragment_interval)
+            }
             "tunnel_mixed_bind" => {
                 settings.tunnel_mixed_bind =
                     serde_json::from_str(&value).unwrap_or(settings.tunnel_mixed_bind)
@@ -436,6 +453,14 @@ async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow:
             serde_json::to_string(&settings.scan_concurrency)?,
         ),
         ("tls_fragment", serde_json::to_string(&settings.tls_fragment)?),
+        (
+            "tls_fragment_length",
+            serde_json::to_string(&settings.tls_fragment_length)?,
+        ),
+        (
+            "tls_fragment_interval",
+            serde_json::to_string(&settings.tls_fragment_interval)?,
+        ),
         (
             "tunnel_mixed_bind",
             serde_json::to_string(&settings.tunnel_mixed_bind)?,
@@ -1086,6 +1111,8 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "scan_ports": settings.scan_ports,
         "scan_concurrency": settings.scan_concurrency,
         "tls_fragment": settings.tls_fragment,
+        "tls_fragment_length": settings.tls_fragment_length,
+        "tls_fragment_interval": settings.tls_fragment_interval,
         "tunnel_mixed_bind": settings.tunnel_mixed_bind,
         "tunnel_tproxy_bind": settings.tunnel_tproxy_bind,
         "tunnel_outbound": settings.tunnel_outbound,
@@ -1250,6 +1277,9 @@ async fn start_tunnel_core(
         dns_warp: settings.tunnel_dns_warp.clone(),
         dns_hijack_bind: Some(settings.tunnel_dns_hijack_bind.clone()).filter(|s| !s.is_empty()),
         sniff: settings.tunnel_sniff,
+        tls_fragment: settings.tls_fragment,
+        tls_fragment_length: Some(settings.tls_fragment_length.clone()).filter(|s| !s.trim().is_empty()),
+        tls_fragment_interval: Some(settings.tls_fragment_interval.clone()).filter(|s| !s.trim().is_empty()),
         fakeip_enable: settings.tunnel_fakeip_enabled,
         fakeip_range_v4: Some(settings.tunnel_fakeip_range_v4.clone()).filter(|s| !s.trim().is_empty()),
         fakeip_range_v6: Some(settings.tunnel_fakeip_range_v6.clone()).filter(|s| !s.trim().is_empty()),

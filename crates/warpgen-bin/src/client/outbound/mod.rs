@@ -1,6 +1,7 @@
 //! 出站抽象与实现：direct（直连）与 warp（warpgen-wg 隧道）。
 
 pub mod direct;
+pub mod fragment;
 pub mod warp;
 
 use crate::client::Policy;
@@ -34,10 +35,11 @@ pub struct OutboundManager {
 }
 
 impl OutboundManager {
-    pub fn new(warp: Option<Arc<dyn OutboundDialer>>) -> Self {
+    /// `fragment`：直连出站对首个 TLS ClientHello 做分片（None = 关闭）。
+    pub fn new(warp: Option<Arc<dyn OutboundDialer>>, fragment: Option<fragment::FragmentConfig>) -> Self {
         Self {
             warp,
-            direct: Arc::new(direct::DirectOutbound),
+            direct: Arc::new(direct::DirectOutbound { fragment }),
         }
     }
 

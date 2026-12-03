@@ -106,6 +106,15 @@ pub struct ClientConfig {
     /// Fake-IP v6 网段（如 `fc00::/18`）。
     #[serde(default)]
     pub fakeip_range_v6: Option<String>,
+    /// TLS 分片：直连出站把首个 ClientHello 切成多段发出（warp 出站不受影响）。
+    #[serde(default)]
+    pub tls_fragment: bool,
+    /// 每片字节数范围 `最小-最大`，空 = 100-200。
+    #[serde(default)]
+    pub tls_fragment_length: Option<String>,
+    /// 片间延迟范围（毫秒）`最小-最大`，空 = 10-20。
+    #[serde(default)]
+    pub tls_fragment_interval: Option<String>,
     /// 协议嗅探（TLS SNI / HTTP Host / QUIC SNI），默认开启。
     #[serde(default = "default_true")]
     pub sniff: bool,
@@ -170,7 +179,18 @@ pub async fn start(config: ClientConfig) -> Result<ClientHandle> {
         )),
         None => None,
     };
-    let manager = Arc::new(outbound::OutboundManager::new(warp_dialer.clone()));
+    let fragment = if config.tls_fragment {
+        let f = outbound::fragment::FragmentConfig::parse(
+            config.tls_fragment_length.as_deref().unwrap_or(""),
+            config.tls_fragment_interval.as_deref().unwrap_or(""),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+        tracing::info!(len = ?f.len, interval_ms = ?f.interval_ms, "tls fragment enabled (direct outbound)");
+        Some(f)
+    } else {
+        None
+    };
+    let manager = Arc::new(outbound::OutboundManager::new(warp_dialer.clone(), fragment));
 
     let dns_direct = Arc::new(dns::DnsResolver::new(&config.dns_direct));
     let dns_warp = match &warp_dialer {
