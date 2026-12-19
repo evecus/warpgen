@@ -70,6 +70,8 @@ pub struct MasqueConfig {
     /// 隧道内本机地址（CIDR），如 `100.96.0.2/32`。
     pub local_address: Vec<String>,
     pub sni: Option<String>,
+    /// 备用 SNI（主 SNI 之后依次尝试；全部端点都失败时轮换）。
+    pub sni_candidates: Vec<String>,
     pub mtu: Option<u32>,
     /// 语义对齐 WG persistent keepalive：session task 的最小驱动间隔（秒）。
     pub keepalive: Option<u16>,
@@ -106,6 +108,16 @@ impl MasqueConfig {
             .get("server_port")
             .and_then(|v| v.as_u64())
             .context("masque config missing `server_port`")? as u16;
+        let sni_candidates: Vec<String> = value
+            .get("sni_candidates")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut endpoints: Vec<String> = value
             .get("endpoints")
             .and_then(|v| v.as_array())
@@ -127,6 +139,7 @@ impl MasqueConfig {
             endpoints,
             local_address,
             sni,
+            sni_candidates,
             mtu: value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32),
             keepalive: None,
             so_mark: None,
@@ -178,40 +191,40 @@ impl MasqueOutbound {
 
         // QUIC 握手 + CONNECT-IP 建链（阻塞式，完成后才有可用出站）。
         // 按候选端点顺序尝试，第一个成功的即用；全部失败才报错。
-        let sni = cfg.sni.clone().unwrap_or_else(|| DEFAULT_SNI.to_string());
-        let reconnect = ReconnectParams {
-            private_key: cfg.private_key.clone(),
-            peer_public_key: cfg.peer_public_key.clone(),
-            sni: sni.clone(),
-            endpoints: cfg.endpoints.clone(),
-            so_mark: cfg.so_mark,
-        };
+        let reconnect = ReconnectParams::from_cfg(cfg);
         let mut last_err = None;
         let mut up = None;
-        for (i, ep) in reconnect.endpoints.iter().enumerate() {
-            match dial_endpoint(ep, &reconnect).await {
+        // 主 SNI 轮询全部端点；都失败后，再用备选 SNI 试第一个端点。
+        let mut plan: Vec<(usize, usize)> = (0..reconnect.endpoints.len()).map(|i| (i, 0)).collect();
+        for si in 1..reconnect.snis.len() {
+            plan.push((0, si));
+        }
+        for (i, si) in plan {
+            let ep = &reconnect.endpoints[i];
+            match dial_endpoint(ep, &reconnect, &reconnect.snis[si]).await {
                 Ok(v) => {
-                    up = Some((i, v));
+                    up = Some((i, si, v));
                     break;
                 }
                 Err(e) => {
-                    tracing::warn!("masque: endpoint {ep} failed: {e:#}");
+                    tracing::warn!("masque: endpoint {ep} (sni {}) failed: {e:#}", reconnect.snis[si]);
                     last_err = Some(e);
                 }
             }
         }
-        let Some((first_idx, (udp, endpoint, session))) = up else {
+        let Some((first_idx, first_sni, (udp, endpoint, session))) = up else {
             return Err(last_err
                 .unwrap_or_else(|| anyhow::anyhow!("masque: no endpoint configured"))
                 .context("masque: establish connect-ip session"));
         };
 
         tokio::spawn(wire_task(
-            session, udp, endpoint, keepalive, reconnect, first_idx, tx_rx, rx_tx, stack.nudger(),
+            session, udp, endpoint, keepalive, reconnect, first_idx, first_sni, tx_rx, rx_tx, stack.nudger(),
         ));
 
         tracing::info!(
-            "masque outbound ready (mtu={mtu}, endpoint={endpoint}, sni={sni})"
+            "masque outbound ready (mtu={mtu}, endpoint={endpoint}, sni={})",
+            ReconnectParams::from_cfg(cfg).snis[first_sni]
         );
         Ok(Self {
             stack,
@@ -270,6 +283,7 @@ async fn resolve_endpoint(ep: &str) -> Result<SocketAddr> {
 async fn dial_endpoint(
     ep: &str,
     params: &ReconnectParams,
+    sni: &str,
 ) -> Result<(tokio::net::UdpSocket, SocketAddr, MasqueSession)> {
     let endpoint = resolve_endpoint(ep)
         .await
@@ -283,8 +297,31 @@ async fn dial_endpoint(
     udp.connect(endpoint).await.context("masque: connect endpoint")?;
     let tls_material = tls::prepare_tls_material(&params.private_key, &params.peer_public_key)
         .context("masque: prepare tls material")?;
-    let session = connect_session(&udp, endpoint, tls_material, &params.sni).await?;
+    let session = connect_session(&udp, endpoint, tls_material, sni).await?;
     Ok((udp, endpoint, session))
+}
+
+/// 探测结果：从发起握手到收到 CONNECT-IP 2xx 的耗时。
+/// 用于端点 / SNI 测速：会真实走完 QUIC + 证书 pin + CONNECT，能通过才算可用。
+pub async fn probe(
+    cfg: &MasqueConfig,
+    endpoint: &str,
+    sni: &str,
+    timeout: Duration,
+) -> Result<Duration> {
+    let params = ReconnectParams::from_cfg(cfg);
+    let started = tokio::time::Instant::now();
+    let (udp, _ep, mut session) =
+        match tokio::time::timeout(timeout, dial_endpoint(endpoint, &params, sni)).await {
+            Ok(r) => r?,
+            Err(_) => bail!("probe timed out after {timeout:?}"),
+        };
+    let rtt = started.elapsed();
+    // 礼貌关闭，让服务端尽早释放会话。
+    let _ = session.conn.close(true, 0, b"probe");
+    let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
+    let _ = flush_conn(&mut session.conn, &udp, &mut out).await;
+    Ok(rtt)
 }
 
 // ── CONNECT-IP 会话建立 ──────────────────────────────────────────────────────
@@ -512,9 +549,28 @@ fn flow_prefix(flow_id: u64) -> Vec<u8> {
 struct ReconnectParams {
     private_key: String,
     peer_public_key: String,
-    sni: String,
+    /// SNI 列表：第 0 个为主 SNI，其余为轮换备选。
+    snis: Vec<String>,
     endpoints: Vec<String>,
     so_mark: Option<u32>,
+}
+
+impl ReconnectParams {
+    fn from_cfg(cfg: &MasqueConfig) -> Self {
+        let mut snis = vec![cfg.sni.clone().unwrap_or_else(|| DEFAULT_SNI.to_string())];
+        for s in &cfg.sni_candidates {
+            if !snis.contains(s) {
+                snis.push(s.clone());
+            }
+        }
+        Self {
+            private_key: cfg.private_key.clone(),
+            peer_public_key: cfg.peer_public_key.clone(),
+            snis,
+            endpoints: cfg.endpoints.clone(),
+            so_mark: cfg.so_mark,
+        }
+    }
 }
 
 /// 一轮 `run_session` 的结束原因。
@@ -547,12 +603,14 @@ async fn wire_task(
     keepalive: Duration,
     reconnect: ReconnectParams,
     first_idx: usize,
+    first_sni: usize,
     mut tx_rx: mpsc::Receiver<Vec<u8>>,
     rx_tx: mpsc::UnboundedSender<Vec<u8>>,
     stack: StackNudger,
 ) {
     let n = reconnect.endpoints.len().max(1);
     let mut idx = first_idx;
+    let mut sni_idx = first_sni;
     loop {
         match run_session(&mut session, &udp, endpoint, keepalive, &mut tx_rx, &rx_tx, &stack).await {
             SessionEnd::StackGone => return,
@@ -565,7 +623,8 @@ async fn wire_task(
         let mut failures = 0usize;
         loop {
             let ep = &reconnect.endpoints[idx % n];
-            let attempt = dial_endpoint(ep, &reconnect);
+            let sni = reconnect.snis[sni_idx % reconnect.snis.len()].clone();
+            let attempt = dial_endpoint(ep, &reconnect, &sni);
             tokio::pin!(attempt);
             // 握手期间同样排空栈发包队列。
             let result = loop {
@@ -577,7 +636,7 @@ async fn wire_task(
             match result {
                 None => return,
                 Some(Ok((new_udp, new_endpoint, new_session))) => {
-                    tracing::info!("masque: session re-established via {new_endpoint}");
+                    tracing::info!("masque: session re-established via {new_endpoint} (sni {sni})");
                     udp = new_udp;
                     endpoint = new_endpoint;
                     session = new_session;
@@ -587,6 +646,8 @@ async fn wire_task(
                     failures += 1;
                     idx = (idx + 1) % n;
                     let wait = if failures % n == 0 {
+                        // 轮完一圈端点仍失败：换下一个 SNI 再来（SNI 被针对时常见）。
+                        sni_idx = (sni_idx + 1) % reconnect.snis.len();
                         let w = backoff;
                         backoff = (backoff * 2).min(RECONNECT_MAX);
                         w

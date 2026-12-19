@@ -281,8 +281,29 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         </div>
         <div class="grid" style="margin-top:8px">
           <div>
-            <label>MASQUE 候选端点（仅 masque 生效；逗号或换行分隔，按序尝试，断线后轮换；空 = 默认 162.159.198.1:443）</label>
-            <textarea id="tunnelMasqueEndpoints" rows="3" placeholder="162.159.198.1&#10;162.159.198.2:443&#10;[2606:4700:103::]:443"></textarea>
+            <label>MASQUE 候选端点（仅 masque 生效；勾选的按序尝试，断线后轮换）</label>
+            <div id="masquePresets" style="display:flex;flex-direction:column;gap:4px;margin:4px 0"></div>
+            <details style="margin:4px 0">
+              <summary class="muted" style="cursor:pointer">其他端口（社区列出，未验证，UDP 443 不通时再试）</summary>
+              <div id="masquePresetsExtra" style="display:flex;flex-direction:column;gap:4px;margin-top:4px"></div>
+            </details>
+            <label>自定义端点（可选；逗号或换行分隔，支持 ip、ip:port、[v6]:port、域名，缺省端口 443）</label>
+            <textarea id="tunnelMasqueEndpoints" rows="2" placeholder="162.159.198.2:4443"></textarea>
+            <div class="muted" style="margin-top:4px">候选越多，最坏情况下启动越慢（每个失败端点最多等 10 秒），建议不超过 5 到 6 个。</div>
+            <label style="display:flex;gap:6px;align-items:center;font-weight:normal;margin-top:8px">
+              <input type="checkbox" id="tunnelMasqueAuto" style="width:auto">
+              启动时自动选择最优端点。masque：把上面的候选加上内置列表实测，保留最快的 4 个可用端点（增加几秒启动时间）；wireguard：未手选端点时，使用最近一次扫描里延迟最低的端点
+            </label>
+            <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <button id="masqueScanBtn" type="button">扫描测速</button>
+              <select id="masqueScanMode" style="width:auto">
+                <option value="quick">快速（4 个 IP 的 443 端口 + IPv6）</option>
+                <option value="full">全量（4 个 IP × 7 个端口，较慢）</option>
+              </select>
+              <button id="masqueApplyBtn" type="button" disabled>应用结果</button>
+            </div>
+            <div id="masqueScanMsg" class="muted" style="margin-top:4px"></div>
+            <div id="masqueScanResult" style="margin-top:4px;overflow-x:auto"></div>
           </div>
           <div>
             <label>MASQUE SNI（空 = 默认 client-masque.cloudflareclient.com）</label>
@@ -412,6 +433,107 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       sel.value = savedEndpoint;
     }
 
+    // MASQUE 候选端点预设：main 默认展示，extra 折叠（未验证）。
+    const MASQUE_PRESETS = [
+      { v: '162.159.198.1:443', l: '162.159.198.1:443（默认）', main: true, def: true },
+      { v: '162.159.198.2:443', l: '162.159.198.2:443', main: true, def: true },
+      { v: '162.159.199.1:443', l: '162.159.199.1:443', main: true, def: true },
+      { v: '162.159.199.2:443', l: '162.159.199.2:443', main: true, def: true },
+      { v: '[2606:4700:103::]:443', l: '[2606:4700:103::]:443（IPv6，需本机有 IPv6）', main: true, def: false },
+      { v: '162.159.198.2:4443', l: '162.159.198.2:4443' },
+      { v: '162.159.198.2:8443', l: '162.159.198.2:8443' },
+      { v: '162.159.198.2:500', l: '162.159.198.2:500' },
+      { v: '162.159.198.2:1701', l: '162.159.198.2:1701' },
+      { v: '162.159.198.2:4500', l: '162.159.198.2:4500' },
+      { v: '162.159.198.2:8095', l: '162.159.198.2:8095' },
+    ];
+
+    function renderMasquePresets() {
+      const make = (list) => list.map((p) =>
+        `<label style="display:flex;gap:6px;align-items:center;font-weight:normal"><input type="checkbox" class="mq-preset" data-v="${escapeHtml(p.v)}" style="width:auto"> ${escapeHtml(p.l)}</label>`
+      ).join('');
+      $('masquePresets').innerHTML = make(MASQUE_PRESETS.filter((p) => p.main));
+      $('masquePresetsExtra').innerHTML = make(MASQUE_PRESETS.filter((p) => !p.main));
+    }
+
+    function splitEndpoints(text) {
+      return String(text || '').split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+    }
+
+    // 回填：命中预设的勾选，其余放进自定义框；设置为空时默认勾选 4 个 IPv4:443。
+    function applyMasqueEndpoints(saved) {
+      renderMasquePresets();
+      const items = splitEndpoints(saved);
+      const known = new Set(MASQUE_PRESETS.map((p) => p.v));
+      const checked = new Set(items.filter((x) => known.has(x)));
+      if (items.length === 0) MASQUE_PRESETS.filter((p) => p.def).forEach((p) => checked.add(p.v));
+      document.querySelectorAll('.mq-preset').forEach((el) => { el.checked = checked.has(el.dataset.v); });
+      $('tunnelMasqueEndpoints').value = items.filter((x) => !known.has(x)).join('\n');
+    }
+
+    // 收集：按预设顺序的勾选项在前，自定义项在后，去重。
+    function collectMasqueEndpoints() {
+      const picked = MASQUE_PRESETS
+        .filter((p) => { const el = document.querySelector(`.mq-preset[data-v="${p.v}"]`); return el && el.checked; })
+        .map((p) => p.v);
+      return [...new Set([...picked, ...splitEndpoints($('tunnelMasqueEndpoints').value)])].join('\n');
+    }
+
+    // 扫描测速：结果只展示，点「应用结果」才写入表单（仍需「保存设置」落库）。
+    let lastMasqueScan = null;
+
+    async function runMasqueScan() {
+      const configId = tunnelConfigId();
+      const msg = $('masqueScanMsg');
+      if (!configId) {
+        msg.textContent = '请先生成并保存一条 WARP 配置';
+        msg.className = 'error';
+        return;
+      }
+      $('masqueScanBtn').disabled = true;
+      $('masqueApplyBtn').disabled = true;
+      msg.textContent = '扫描中，请稍候（快速约数秒，全量可能需要 30 秒以上）...';
+      msg.className = 'muted';
+      try {
+        // 用当前表单里的候选与 SNI，先落库，保证后端读到的就是你看到的。
+        await saveSettings();
+        const r = await api('/api/masque/scan', {
+          method: 'POST',
+          body: JSON.stringify({ config_id: configId, full: $('masqueScanMode').value === 'full' }),
+        });
+        lastMasqueScan = r;
+        const row = (x) => `<tr><td>${escapeHtml(x.target)}</td><td>${x.ok ? x.rtt_ms + ' ms' : '不通'}</td><td class="muted">${x.ok ? '' : escapeHtml((x.error || '').slice(0, 60))}</td></tr>`;
+        $('masqueScanResult').innerHTML =
+          '<table><thead><tr><th>端点</th><th>握手耗时</th><th></th></tr></thead><tbody>' +
+          r.endpoints.map(row).join('') + '</tbody></table>' +
+          (r.snis.length
+            ? '<table style="margin-top:6px"><thead><tr><th>SNI（在最快端点上测试）</th><th>耗时</th><th></th></tr></thead><tbody>' + r.snis.map(row).join('') + '</tbody></table>'
+            : '');
+        const ok = r.best_endpoints.length;
+        msg.textContent = ok
+          ? `共 ${r.endpoints.length} 个候选，${ok} 个可用；最快：${r.best_endpoints[0]}`
+          : '没有任何端点可用：UDP 443 可能被封或限速，可试试全量扫描或其他端口';
+        msg.className = ok ? 'ok' : 'error';
+        $('masqueApplyBtn').disabled = !ok;
+      } catch (err) {
+        msg.textContent = '扫描失败：' + err.message;
+        msg.className = 'error';
+      } finally {
+        $('masqueScanBtn').disabled = false;
+      }
+    }
+
+    function applyMasqueScan() {
+      if (!lastMasqueScan || !lastMasqueScan.best_endpoints.length) return;
+      applyMasqueEndpoints(lastMasqueScan.best_endpoints.slice(0, 4).join('\n'));
+      if (lastMasqueScan.best_sni) {
+        const def = 'client-masque.cloudflareclient.com';
+        $('tunnelMasqueSni').value = lastMasqueScan.best_sni === def ? '' : lastMasqueScan.best_sni;
+      }
+      $('masqueScanMsg').textContent = '已填入表单（最快的 4 个端点），记得点「保存设置」';
+      $('masqueScanMsg').className = 'ok';
+    }
+
     // 协议联动：masque 固定走默认域名端点（QUIC/UDP 443），
     // 扫描出的 WireGuard 端点对它无效，故禁用端点选择并给出提示。
     function applyProtocolUI() {
@@ -498,7 +620,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       $('tunnelDnsHijack').value = s.tunnel_dns_hijack_bind || '';
       $('tunnelSniff').value = s.tunnel_sniff === false ? 'false' : 'true';
       $('tunnelProtocol').value = s.tunnel_protocol || 'wireguard';
-      $('tunnelMasqueEndpoints').value = s.tunnel_masque_endpoints || '';
+      applyMasqueEndpoints(s.tunnel_masque_endpoints);
+      $('tunnelMasqueAuto').checked = !!s.tunnel_masque_auto;
       $('tunnelMasqueSni').value = s.tunnel_masque_sni || '';
       applyProtocolUI();
       // WARP 端点覆盖：独立于并行加载顺序回填（loadEndpoints 重建 select 后也会再回填一次）。
@@ -721,7 +844,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         tunnel_outbound: $('tunnelOutbound').value || 'warp',
         tunnel_protocol: $('tunnelProtocol').value || 'wireguard',
         tunnel_endpoint: $('tunnelEndpoint').value || '',
-        tunnel_masque_endpoints: $('tunnelMasqueEndpoints').value.trim(),
+        tunnel_masque_endpoints: collectMasqueEndpoints(),
+        tunnel_masque_auto: $('tunnelMasqueAuto').checked,
         tunnel_masque_sni: $('tunnelMasqueSni').value.trim(),
         tunnel_rules: $('tunnelRules').value.split('\n').map((x) => x.trim()).filter(Boolean),
         tunnel_dns_direct: $('tunnelDnsDirect').value.split(',').map((x) => x.trim()).filter(Boolean),
@@ -782,6 +906,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       }
     });
 
+    $('masqueScanBtn').addEventListener('click', runMasqueScan);
+    $('masqueApplyBtn').addEventListener('click', applyMasqueScan);
     $('tunnelStartBtn').addEventListener('click', startTunnel);
     $('tunnelStopBtn').addEventListener('click', stopTunnel);
     // 协议切换：masque 固定走默认域名端点（UDP 443），禁用并提示端点选择。

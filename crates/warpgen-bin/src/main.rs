@@ -29,6 +29,7 @@ use warpgen_scan::{ProbeIdentity, ScanEvent, SearchOptions, Verifier, search as 
 /// WARP 客户端运行时（原 warpgen-client crate，已并入本 crate）：
 /// inbound（mixed/tproxy）+ outbound（direct/warp）+ router/dns/fakeip/sockopt。
 mod client;
+mod masque_auto;
 
 /// 网页面板 HTML（由原 static/index.html 转为 Rust 字符串常量，去掉 include_str! 内嵌）。
 #[path = "../static/index.rs"]
@@ -71,6 +72,8 @@ struct RuntimeSettings {
     tunnel_masque_endpoints: String,
     /// MASQUE TLS SNI 覆盖（空 = 使用配置默认）。
     tunnel_masque_sni: String,
+    /// MASQUE 启动时自动测速，选出可用且最快的端点（并验证 SNI）。
+    tunnel_masque_auto: bool,
     /// Fake-IP：warp 出站域名在 DNS 劫持里返回假地址。
     tunnel_fakeip_enabled: bool,
     /// Fake-IP v4 网段（如 `198.18.0.0/15`）。
@@ -128,6 +131,7 @@ impl Default for RuntimeSettings {
             tunnel_endpoint: String::new(),
             tunnel_masque_endpoints: String::new(),
             tunnel_masque_sni: String::new(),
+            tunnel_masque_auto: false,
             tunnel_fakeip_enabled: false,
             tunnel_fakeip_range_v4: "198.18.0.0/15".into(),
             tunnel_fakeip_range_v6: String::new(),
@@ -399,6 +403,10 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<RuntimeSettings> {
                 settings.tunnel_masque_endpoints =
                     serde_json::from_str(&value).unwrap_or(settings.tunnel_masque_endpoints)
             }
+            "tunnel_masque_auto" => {
+                settings.tunnel_masque_auto =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_masque_auto)
+            }
             "tunnel_masque_sni" => {
                 settings.tunnel_masque_sni =
                     serde_json::from_str(&value).unwrap_or(settings.tunnel_masque_sni)
@@ -524,6 +532,10 @@ async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow:
         (
             "tunnel_masque_endpoints",
             serde_json::to_string(&settings.tunnel_masque_endpoints)?,
+        ),
+        (
+            "tunnel_masque_auto",
+            serde_json::to_string(&settings.tunnel_masque_auto)?,
         ),
         (
             "tunnel_masque_sni",
@@ -1163,6 +1175,7 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "tunnel_endpoint": settings.tunnel_endpoint,
         "tunnel_masque_endpoints": settings.tunnel_masque_endpoints,
         "tunnel_masque_sni": settings.tunnel_masque_sni,
+        "tunnel_masque_auto": settings.tunnel_masque_auto,
         "tunnel_fakeip_enabled": settings.tunnel_fakeip_enabled,
         "tunnel_fakeip_range_v4": settings.tunnel_fakeip_range_v4,
         "tunnel_fakeip_range_v6": settings.tunnel_fakeip_range_v6,
@@ -1302,7 +1315,29 @@ async fn start_tunnel_core(
     // masque 走 QUIC over UDP 443 + 固定域名端点，套用这些端口会导致握手超时，
     // 因此 masque 始终使用配置里的默认域名端点，忽略面板选中的扫描端点。
     if matches!(protocol, client::outbound::warp::TunnelProtocol::WireGuard) {
-        if let Some(server) = server.as_deref().filter(|s| !s.is_empty()) {
+        // 开了「自动选择」且没手选端点：用最近一次扫描里延迟最低的端点
+        // （启动时不重新扫描，WireGuard 全量扫描耗时太长；要刷新请先在面板点扫描）。
+        let auto_pick: Option<String> = if settings_pre.tunnel_masque_auto
+            && server.as_deref().map_or(true, |s| s.is_empty())
+        {
+            sqlx::query("SELECT host, port FROM endpoints ORDER BY rtt_ms ASC LIMIT 1")
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| {
+                    let host = r.try_get::<String, _>("host").unwrap_or_default();
+                    let port = r.try_get::<i64, _>("port").unwrap_or(2408);
+                    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+                })
+        } else {
+            None
+        };
+        if let Some(ep) = &auto_pick {
+            tracing::info!("wireguard auto-select: using fastest scanned endpoint {ep}");
+        }
+        let server_eff = server.clone().or(auto_pick);
+        if let Some(server) = server_eff.as_deref().filter(|s| !s.is_empty()) {
             let (host, port) = warpgen_core::split_endpoint(server);
             if let Some(obj) = warp.as_object_mut() {
                 obj.insert("server".to_string(), serde_json::json!(host));
@@ -1336,7 +1371,7 @@ async fn start_tunnel_core(
     }
 
     let settings = state.settings.read().await.clone();
-    let cfg = client::ClientConfig {
+    let mut cfg = client::ClientConfig {
         warp: Some(warp),
         tunnel_protocol: Some(protocol.as_str().to_string()),
         mixed_bind: Some(settings.tunnel_mixed_bind.clone()).filter(|s| !s.is_empty()),
@@ -1369,6 +1404,17 @@ async fn start_tunnel_core(
         client::sockopt::set_fwmark(so_mark);
     }
 
+    // masque 自动测速：必须在 set_fwmark 之后（探测 socket 同样要打标防回环）。
+    if settings.tunnel_masque_auto
+        && matches!(protocol, client::outbound::warp::TunnelProtocol::Masque)
+    {
+        if let Some(w) = cfg.warp.as_mut() {
+            if let Err(e) = masque_auto::auto_select(w, client::sockopt::fwmark_nonzero()).await {
+                tracing::warn!("masque auto-select failed: {e:#}");
+            }
+        }
+    }
+
     match client::start(cfg).await {
         Ok(handle) => {
             // 监听就绪后再装防火墙/策略路由；失败回滚整个启动（tproxy 没有规则可独立工作）。
@@ -1396,6 +1442,63 @@ async fn start_tunnel_core(
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, format!("{e:#}"))),
     }
+}
+
+#[derive(Deserialize)]
+struct MasqueScanRequest {
+    config_id: i64,
+    /// true = 全量（4 个 IP × 7 个端口）；默认快速（4 个 IP:443 + IPv6）。
+    #[serde(default)]
+    full: bool,
+}
+
+/// 手动扫描：测每个候选 MASQUE 端点 / SNI 能否真实建立 CONNECT-IP，返回耗时。
+/// 不改动任何设置，也不影响正在运行的隧道。
+async fn masque_scan(
+    State(state): State<AppState>,
+    Json(body): Json<MasqueScanRequest>,
+) -> Response {
+    let bad = |code: StatusCode, msg: String| {
+        (code, Json(serde_json::json!({"error": msg}))).into_response()
+    };
+    let json_text: Option<String> =
+        match sqlx::query_scalar("SELECT masque_json FROM configs WHERE id = ?")
+            .bind(body.config_id)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    let Some(json_text) = json_text.filter(|t| !t.is_empty()) else {
+        return bad(StatusCode::BAD_REQUEST, "config has no masque payload".into());
+    };
+    let warp: serde_json::Value = match serde_json::from_str(&json_text) {
+        Ok(v) => v,
+        Err(e) => return bad(StatusCode::BAD_REQUEST, format!("bad config: {e}")),
+    };
+    let mut cfg = match warpgen_masque::MasqueConfig::from_singbox(&warp) {
+        Ok(c) => c,
+        Err(e) => return bad(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    cfg.so_mark = client::sockopt::fwmark_nonzero();
+
+    let settings = state.settings.read().await.clone();
+    let user_eps: Vec<String> = settings
+        .tunnel_masque_endpoints
+        .split(|c: char| c == ',' || c == '\n' || c == ';')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect();
+    let mut candidates = user_eps;
+    candidates.extend(if body.full {
+        masque_auto::full_endpoints()
+    } else {
+        masque_auto::quick_endpoints()
+    });
+    let sni = Some(settings.tunnel_masque_sni.trim().to_string()).filter(|s| !s.is_empty());
+    let report = masque_auto::scan(&cfg, candidates, sni, Vec::new()).await;
+    Json(report).into_response()
 }
 
 async fn tunnel_start(
@@ -1568,6 +1671,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/configs/:id/download", get(download_config))
         .route("/api/scan", post(scan_endpoints))
         .route("/api/endpoints", get(list_endpoints))
+        .route("/api/masque/scan", post(masque_scan))
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/tunnel/start", post(tunnel_start))
         .route("/api/tunnel/stop", post(tunnel_stop))
