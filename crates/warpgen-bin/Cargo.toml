@@ -1,0 +1,45 @@
+[package]
+name = "warpgen-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "warpgen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+etherparse = "0.15"
+ipnet = "2.9"
+libc = "0.2"
+ring = "0.17"
+socket2 = { version = "0.5", features = ["all"] }
+frsp = "0.1.0"
+argon2 = "0.5"
+aes-gcm = "0.10"
+axum = "0.7"
+chrono = { version = "0.4", features = ["clock"] }
+futures-util = "0.3"
+hex = "0.4"
+password-hash = { version = "0.5", features = ["std"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "chrono", "macros", "migrate"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = "0.5"
+tower-http = { version = "0.5", features = ["fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+warpgen-core = { path = "../warpgen-core" }
+warpgen-scan = { path = "../warpgen-scan" }
+warpgen-netstack = { path = "../warpgen-netstack" }
+warpgen-masque = { path = "../warpgen-masque" }
+warpgen-iproute = { path = "../warpgen-iproute" }
+warpgen-wg = { path = "../warpgen-wg" }

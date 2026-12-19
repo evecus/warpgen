@@ -1,0 +1,4 @@
+warpgen.example.com {
+    encode gzip
+    reverse_proxy warpgen:8080
+}

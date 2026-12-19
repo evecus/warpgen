@@ -1,0 +1,48 @@
+name: linux arm64 ci
+
+on:
+  workflow_dispatch:
+  
+  
+env:
+  BIN_NAME: warpgen
+
+jobs:
+  build-arm64-musl:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build (aarch64-unknown-linux-musl, release)
+        run: cargo build --release --target aarch64-unknown-linux-musl
+        env:
+          # musl-tools only ships a C compiler; BoringSSL (quiche) also needs a C++ one
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CXX_aarch64_unknown_linux_musl: g++
+          # Ubuntu's g++ enables _FORTIFY_SOURCE by default (glibc-only __memcpy_chk); disable for musl
+          CFLAGS_aarch64_unknown_linux_musl: -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+          CXXFLAGS_aarch64_unknown_linux_musl: -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+
+      - name: Collect artifact
+        run: |
+          cp target/aarch64-unknown-linux-musl/release/${{ env.BIN_NAME }} ${{ env.BIN_NAME }}-linux-arm64
+      
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test
+          prerelease: true
+          files: ${{ env.BIN_NAME }}-linux-arm64

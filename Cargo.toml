@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/warpgen-core",
+    "crates/warpgen-scan",
+    "crates/warpgen-bin",
+    "crates/warpgen-wg",
+    "crates/warpgen-netstack",
+    "crates/warpgen-masque",
+    "crates/warpgen-iproute",
+]
+default-members = ["crates/warpgen-bin"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[profile.release]
+strip = true
+debug = false
+codegen-units = 1
+lto = true
+opt-level = 2
