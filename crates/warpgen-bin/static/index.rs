@@ -279,6 +279,21 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
             </select>
           </div>
         </div>
+        <div class="grid" style="margin-top:8px">
+          <div>
+            <label>MASQUE 候选端点（仅 masque 生效；逗号或换行分隔，按序尝试，断线后轮换；空 = 默认 162.159.198.1:443）</label>
+            <textarea id="tunnelMasqueEndpoints" rows="3" placeholder="162.159.198.1&#10;162.159.198.2:443&#10;[2606:4700:103::]:443"></textarea>
+          </div>
+          <div>
+            <label>MASQUE SNI（空 = 默认 client-masque.cloudflareclient.com）</label>
+            <input id="tunnelMasqueSni" list="masqueSniList" placeholder="zt-masque.cloudflareclient.com">
+            <datalist id="masqueSniList">
+              <option value="client-masque.cloudflareclient.com">
+              <option value="zt-masque.cloudflareclient.com">
+              <option value="consumer-masque.cloudflareclient.com">
+            </datalist>
+          </div>
+        </div>
         <div style="margin-top:8px">
           <button id="saveSettingsBtn4">保存设置</button>
         </div>
@@ -407,7 +422,7 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       const isMasque = proto.value === 'masque';
       sel.disabled = isMasque;
       hint.textContent = isMasque
-        ? 'masque 固定使用配置默认域名端点（QUIC / UDP 443），端点选择不适用'
+        ? 'masque 不使用此处的 WireGuard 扫描端点；请在下方「MASQUE 候选端点」填写（QUIC / UDP 443）'
         : '';
     }
 
@@ -483,6 +498,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
       $('tunnelDnsHijack').value = s.tunnel_dns_hijack_bind || '';
       $('tunnelSniff').value = s.tunnel_sniff === false ? 'false' : 'true';
       $('tunnelProtocol').value = s.tunnel_protocol || 'wireguard';
+      $('tunnelMasqueEndpoints').value = s.tunnel_masque_endpoints || '';
+      $('tunnelMasqueSni').value = s.tunnel_masque_sni || '';
       applyProtocolUI();
       // WARP 端点覆盖：独立于并行加载顺序回填（loadEndpoints 重建 select 后也会再回填一次）。
       savedEndpoint = s.tunnel_endpoint || '';
@@ -704,6 +721,8 @@ pub const INDEX_HTML: &str = r##"<!doctype html>
         tunnel_outbound: $('tunnelOutbound').value || 'warp',
         tunnel_protocol: $('tunnelProtocol').value || 'wireguard',
         tunnel_endpoint: $('tunnelEndpoint').value || '',
+        tunnel_masque_endpoints: $('tunnelMasqueEndpoints').value.trim(),
+        tunnel_masque_sni: $('tunnelMasqueSni').value.trim(),
         tunnel_rules: $('tunnelRules').value.split('\n').map((x) => x.trim()).filter(Boolean),
         tunnel_dns_direct: $('tunnelDnsDirect').value.split(',').map((x) => x.trim()).filter(Boolean),
         tunnel_dns_warp: $('tunnelDnsWarp').value.split(',').map((x) => x.trim()).filter(Boolean),

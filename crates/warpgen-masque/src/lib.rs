@@ -64,6 +64,9 @@ pub struct MasqueConfig {
     pub peer_public_key: String,
     pub server: String,
     pub server_port: u16,
+    /// 候选端点列表（`host:port` / `[v6]:port`），按顺序尝试；断线重连时轮换。
+    /// 为空时退回 `server:server_port`。IPv4 / IPv6 / 域名可混用。
+    pub endpoints: Vec<String>,
     /// 隧道内本机地址（CIDR），如 `100.96.0.2/32`。
     pub local_address: Vec<String>,
     pub sni: Option<String>,
@@ -98,14 +101,30 @@ impl MasqueConfig {
             .and_then(|t| t.get("server_name"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+        let server = get_str("server")?;
+        let server_port = value
+            .get("server_port")
+            .and_then(|v| v.as_u64())
+            .context("masque config missing `server_port`")? as u16;
+        let mut endpoints: Vec<String> = value
+            .get("endpoints")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if endpoints.is_empty() {
+            endpoints.push(join_host_port(&server, server_port));
+        }
         Ok(Self {
             private_key: get_str("private_key")?,
             peer_public_key: get_str("peer_public_key")?,
-            server: get_str("server")?,
-            server_port: value
-                .get("server_port")
-                .and_then(|v| v.as_u64())
-                .context("masque config missing `server_port`")? as u16,
+            server,
+            server_port,
+            endpoints,
             local_address,
             sni,
             mtu: value.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32),
@@ -146,19 +165,6 @@ impl MasqueOutbound {
         let mtu = cfg.mtu.unwrap_or(DEFAULT_MTU);
         let keepalive = Duration::from_secs(cfg.keepalive.unwrap_or(DEFAULT_PING_SECS) as u64);
 
-        let endpoint = resolve_endpoint(&cfg.server, cfg.server_port)
-            .await
-            .context("masque: resolve endpoint")?;
-
-        let bind: SocketAddr = if endpoint.is_ipv4() {
-            SocketAddr::from(([0, 0, 0, 0], 0))
-        } else {
-            SocketAddr::from(([0u16; 8], 0))
-        };
-        let udp = bind_marked_udp(bind, cfg.so_mark)
-            .context("masque: bind endpoint udp socket")?;
-        udp.connect(endpoint).await.context("masque: connect endpoint")?;
-
         // 隧道内协议栈；网关取值语义与 warpgen-wg 相同（Medium::Ip 仅查表用）。
         let v4_gw = local_v4.map(|ip| match ip {
             IpAddr::V4(v) => Ipv4Addr::from(u32::from(v).wrapping_add(1)),
@@ -171,24 +177,41 @@ impl MasqueOutbound {
         let (stack, tx_rx, rx_tx) = IpStack::spawn(mtu, &cidrs, v4_gw, v6_gw);
 
         // QUIC 握手 + CONNECT-IP 建链（阻塞式，完成后才有可用出站）。
-        let tls_material = tls::prepare_tls_material(&cfg.private_key, &cfg.peer_public_key)
-            .context("masque: prepare tls material")?;
-        let session = connect_session(&udp, endpoint, tls_material, cfg.sni.as_deref().unwrap_or(DEFAULT_SNI))
-            .await
-            .context("masque: establish connect-ip session")?;
-
+        // 按候选端点顺序尝试，第一个成功的即用；全部失败才报错。
+        let sni = cfg.sni.clone().unwrap_or_else(|| DEFAULT_SNI.to_string());
         let reconnect = ReconnectParams {
             private_key: cfg.private_key.clone(),
             peer_public_key: cfg.peer_public_key.clone(),
-            sni: cfg.sni.clone().unwrap_or_else(|| DEFAULT_SNI.to_string()),
+            sni: sni.clone(),
+            endpoints: cfg.endpoints.clone(),
+            so_mark: cfg.so_mark,
         };
+        let mut last_err = None;
+        let mut up = None;
+        for (i, ep) in reconnect.endpoints.iter().enumerate() {
+            match dial_endpoint(ep, &reconnect).await {
+                Ok(v) => {
+                    up = Some((i, v));
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("masque: endpoint {ep} failed: {e:#}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        let Some((first_idx, (udp, endpoint, session))) = up else {
+            return Err(last_err
+                .unwrap_or_else(|| anyhow::anyhow!("masque: no endpoint configured"))
+                .context("masque: establish connect-ip session"));
+        };
+
         tokio::spawn(wire_task(
-            session, udp, endpoint, keepalive, reconnect, tx_rx, rx_tx, stack.nudger(),
+            session, udp, endpoint, keepalive, reconnect, first_idx, tx_rx, rx_tx, stack.nudger(),
         ));
 
         tracing::info!(
-            "masque outbound ready (mtu={mtu}, endpoint={endpoint}, sni={})",
-            cfg.sni.as_deref().unwrap_or(DEFAULT_SNI)
+            "masque outbound ready (mtu={mtu}, endpoint={endpoint}, sni={sni})"
         );
         Ok(Self {
             stack,
@@ -214,13 +237,54 @@ impl MasqueOutbound {
     }
 }
 
-async fn resolve_endpoint(host: &str, port: u16) -> Result<SocketAddr> {
+/// 拼 `host:port`；IPv6 字面量自动加方括号。
+fn join_host_port(host: &str, port: u16) -> String {
     let host = host.trim_matches(|c| c == '[' || c == ']');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
+}
+
+/// 解析候选端点字符串：`1.2.3.4`、`1.2.3.4:443`、`[2606:4700:103::]:443`、
+/// 裸 IPv6、`host:443`、`host`（缺省端口 443）。域名走系统解析，取第一个地址。
+async fn resolve_endpoint(ep: &str) -> Result<SocketAddr> {
+    let ep = ep.trim();
+    if let Ok(sa) = ep.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    if let Ok(ip) = ep.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, DEFAULT_PORT));
+    }
+    let target = match ep.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => format!("{h}:{p}"),
+        _ => format!("{ep}:{DEFAULT_PORT}"),
+    };
+    let mut addrs = tokio::net::lookup_host(target.as_str()).await?;
     addrs.next().context("no address for endpoint host")
+}
+
+/// 对单个候选端点：解析 → 建 socket → QUIC + CONNECT-IP。
+/// 每次调用都重新建 socket（IPv4 / IPv6 端点族不同，重连换端点必须换 socket）。
+async fn dial_endpoint(
+    ep: &str,
+    params: &ReconnectParams,
+) -> Result<(tokio::net::UdpSocket, SocketAddr, MasqueSession)> {
+    let endpoint = resolve_endpoint(ep)
+        .await
+        .with_context(|| format!("masque: resolve endpoint {ep}"))?;
+    let bind: SocketAddr = if endpoint.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    let udp = bind_marked_udp(bind, params.so_mark).context("masque: bind endpoint udp socket")?;
+    udp.connect(endpoint).await.context("masque: connect endpoint")?;
+    let tls_material = tls::prepare_tls_material(&params.private_key, &params.peer_public_key)
+        .context("masque: prepare tls material")?;
+    let session = connect_session(&udp, endpoint, tls_material, &params.sni).await?;
+    Ok((udp, endpoint, session))
 }
 
 // ── CONNECT-IP 会话建立 ──────────────────────────────────────────────────────
@@ -449,6 +513,8 @@ struct ReconnectParams {
     private_key: String,
     peer_public_key: String,
     sni: String,
+    endpoints: Vec<String>,
+    so_mark: Option<u32>,
 }
 
 /// 一轮 `run_session` 的结束原因。
@@ -476,15 +542,17 @@ async fn sleep_draining(tx_rx: &mut mpsc::Receiver<Vec<u8>>, dur: Duration) -> b
 #[allow(clippy::too_many_arguments)]
 async fn wire_task(
     mut session: MasqueSession,
-    udp: tokio::net::UdpSocket,
-    endpoint: SocketAddr,
+    mut udp: tokio::net::UdpSocket,
+    mut endpoint: SocketAddr,
     keepalive: Duration,
     reconnect: ReconnectParams,
+    first_idx: usize,
     mut tx_rx: mpsc::Receiver<Vec<u8>>,
     rx_tx: mpsc::UnboundedSender<Vec<u8>>,
     stack: StackNudger,
 ) {
-    let mut buf = vec![0u8; 65535];
+    let n = reconnect.endpoints.len().max(1);
+    let mut idx = first_idx;
     loop {
         match run_session(&mut session, &udp, endpoint, keepalive, &mut tx_rx, &rx_tx, &stack).await {
             SessionEnd::StackGone => return,
@@ -492,17 +560,12 @@ async fn wire_task(
         }
         tracing::warn!("masque: session lost, reconnecting");
 
+        // 先重试当前端点，失败后依次轮换候选端点；轮完一圈再退避。
         let mut backoff = RECONNECT_MIN;
-        session = loop {
-            // 丢弃旧连接遗留在 socket 里的陈旧包，避免干扰新握手。
-            while udp.try_recv(&mut buf).is_ok() {}
-
-            let attempt = async {
-                let tls_material =
-                    tls::prepare_tls_material(&reconnect.private_key, &reconnect.peer_public_key)
-                        .context("masque: prepare tls material")?;
-                connect_session(&udp, endpoint, tls_material, &reconnect.sni).await
-            };
+        let mut failures = 0usize;
+        loop {
+            let ep = &reconnect.endpoints[idx % n];
+            let attempt = dial_endpoint(ep, &reconnect);
             tokio::pin!(attempt);
             // 握手期间同样排空栈发包队列。
             let result = loop {
@@ -513,19 +576,30 @@ async fn wire_task(
             };
             match result {
                 None => return,
-                Some(Ok(s)) => {
-                    tracing::info!("masque: session re-established");
-                    break s;
+                Some(Ok((new_udp, new_endpoint, new_session))) => {
+                    tracing::info!("masque: session re-established via {new_endpoint}");
+                    udp = new_udp;
+                    endpoint = new_endpoint;
+                    session = new_session;
+                    break;
                 }
                 Some(Err(e)) => {
-                    tracing::warn!("masque: reconnect failed: {e:#}; retry in {backoff:?}");
-                    if !sleep_draining(&mut tx_rx, backoff).await {
+                    failures += 1;
+                    idx = (idx + 1) % n;
+                    let wait = if failures % n == 0 {
+                        let w = backoff;
+                        backoff = (backoff * 2).min(RECONNECT_MAX);
+                        w
+                    } else {
+                        Duration::from_millis(200)
+                    };
+                    tracing::warn!("masque: reconnect via {ep} failed: {e:#}; next try in {wait:?}");
+                    if !sleep_draining(&mut tx_rx, wait).await {
                         return;
                     }
-                    backoff = (backoff * 2).min(RECONNECT_MAX);
                 }
             }
-        };
+        }
     }
 }
 
@@ -743,5 +817,32 @@ mod tests {
         assert_eq!(cfg.local_address, vec!["100.96.0.2/32".to_string()]);
         assert_eq!(cfg.sni.as_deref(), Some("client-masque.cloudflareclient.com"));
         assert_eq!(cfg.mtu, Some(1280));
+        assert_eq!(cfg.endpoints, vec!["162.159.198.1:443".to_string()]);
+    }
+
+    #[test]
+    fn from_singbox_endpoints_list() {
+        let v: serde_json::Value = serde_json::json!({
+            "server": "162.159.198.1", "server_port": 443,
+            "private_key": "a", "peer_public_key": "b", "address": ["100.96.0.2/32"],
+            "endpoints": ["[2606:4700:103::]:443", "162.159.198.2:443"],
+        });
+        let cfg = MasqueConfig::from_singbox(&v).unwrap();
+        assert_eq!(cfg.endpoints.len(), 2);
+        assert_eq!(cfg.endpoints[0], "[2606:4700:103::]:443");
+    }
+
+    #[tokio::test]
+    async fn resolve_endpoint_forms() {
+        assert_eq!(resolve_endpoint("1.2.3.4").await.unwrap(), "1.2.3.4:443".parse().unwrap());
+        assert_eq!(resolve_endpoint("1.2.3.4:4443").await.unwrap(), "1.2.3.4:4443".parse().unwrap());
+        assert_eq!(
+            resolve_endpoint("2606:4700:103::").await.unwrap(),
+            "[2606:4700:103::]:443".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_endpoint("[2606:4700:103::]:8443").await.unwrap(),
+            "[2606:4700:103::]:8443".parse().unwrap()
+        );
     }
 }

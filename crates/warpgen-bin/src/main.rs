@@ -66,6 +66,11 @@ struct RuntimeSettings {
     tunnel_protocol: String,
     /// WARP 端点覆盖（扫描结果 `host:port`，空 = 使用配置默认域名）。
     tunnel_endpoint: String,
+    /// MASQUE 候选端点（逗号 / 换行分隔；`ip`、`ip:port`、`[v6]:port`、域名，缺省端口 443）。
+    /// 空 = 使用配置默认端点。多个时按序尝试，断线重连时轮换。
+    tunnel_masque_endpoints: String,
+    /// MASQUE TLS SNI 覆盖（空 = 使用配置默认）。
+    tunnel_masque_sni: String,
     /// Fake-IP：warp 出站域名在 DNS 劫持里返回假地址。
     tunnel_fakeip_enabled: bool,
     /// Fake-IP v4 网段（如 `198.18.0.0/15`）。
@@ -121,6 +126,8 @@ impl Default for RuntimeSettings {
             tunnel_sniff: true,
             tunnel_protocol: "wireguard".into(),
             tunnel_endpoint: String::new(),
+            tunnel_masque_endpoints: String::new(),
+            tunnel_masque_sni: String::new(),
             tunnel_fakeip_enabled: false,
             tunnel_fakeip_range_v4: "198.18.0.0/15".into(),
             tunnel_fakeip_range_v6: String::new(),
@@ -388,6 +395,14 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<RuntimeSettings> {
                 settings.tunnel_endpoint =
                     serde_json::from_str(&value).unwrap_or(settings.tunnel_endpoint)
             }
+            "tunnel_masque_endpoints" => {
+                settings.tunnel_masque_endpoints =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_masque_endpoints)
+            }
+            "tunnel_masque_sni" => {
+                settings.tunnel_masque_sni =
+                    serde_json::from_str(&value).unwrap_or(settings.tunnel_masque_sni)
+            }
             "tunnel_fakeip_enabled" => {
                 settings.tunnel_fakeip_enabled =
                     serde_json::from_str(&value).unwrap_or(settings.tunnel_fakeip_enabled)
@@ -505,6 +520,14 @@ async fn save_settings(pool: &SqlitePool, settings: &RuntimeSettings) -> anyhow:
         (
             "tunnel_endpoint",
             serde_json::to_string(&settings.tunnel_endpoint)?,
+        ),
+        (
+            "tunnel_masque_endpoints",
+            serde_json::to_string(&settings.tunnel_masque_endpoints)?,
+        ),
+        (
+            "tunnel_masque_sni",
+            serde_json::to_string(&settings.tunnel_masque_sni)?,
         ),
         (
             "tunnel_fakeip_enabled",
@@ -1138,6 +1161,8 @@ async fn get_settings(State(state): State<AppState>) -> Response {
         "tunnel_sniff": settings.tunnel_sniff,
         "tunnel_protocol": settings.tunnel_protocol,
         "tunnel_endpoint": settings.tunnel_endpoint,
+        "tunnel_masque_endpoints": settings.tunnel_masque_endpoints,
+        "tunnel_masque_sni": settings.tunnel_masque_sni,
         "tunnel_fakeip_enabled": settings.tunnel_fakeip_enabled,
         "tunnel_fakeip_range_v4": settings.tunnel_fakeip_range_v4,
         "tunnel_fakeip_range_v6": settings.tunnel_fakeip_range_v6,
@@ -1282,6 +1307,30 @@ async fn start_tunnel_core(
             if let Some(obj) = warp.as_object_mut() {
                 obj.insert("server".to_string(), serde_json::json!(host));
                 obj.insert("server_port".to_string(), serde_json::json!(port));
+            }
+        }
+    }
+
+    // masque：候选端点（IPv4 / IPv6 / 域名，按序尝试）与 SNI 覆盖。
+    if matches!(protocol, client::outbound::warp::TunnelProtocol::Masque) {
+        let s = state.settings.read().await;
+        let eps: Vec<String> = s
+            .tunnel_masque_endpoints
+            .split(|c: char| c == ',' || c == '\n' || c == ';')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        let sni = s.tunnel_masque_sni.trim().to_string();
+        drop(s);
+        if let Some(obj) = warp.as_object_mut() {
+            if !eps.is_empty() {
+                obj.insert("endpoints".to_string(), serde_json::json!(eps));
+            }
+            if !sni.is_empty() {
+                obj.insert(
+                    "tls".to_string(),
+                    serde_json::json!({"enabled": true, "server_name": sni}),
+                );
             }
         }
     }
