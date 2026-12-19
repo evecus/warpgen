@@ -1610,7 +1610,12 @@ async fn main() -> anyhow::Result<()> {
         // 注意：bin crate 编译产物名为 `warpgen`，tracing target 也是 `warpgen`，
         // 默认过滤器必须与之匹配，否则 info 日志会被全部吞掉。
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warpgen=info".into()))
-        .with(tracing_subscriber::fmt::layer())
+        // 非终端输出（systemd / docker / 重定向）不带 ANSI 颜色码：
+        // journald 遇到控制字符会把整行显示成 `[NNB blob data]`。
+        .with(tracing_subscriber::fmt::layer().with_ansi(
+            std::io::IsTerminal::is_terminal(&std::io::stdout())
+                && std::env::var_os("NO_COLOR").is_none(),
+        ))
         .init();
 
     // 子命令分流：`warpgen ruleset-convert -i rules.yaml [-o rules.frs]`
